@@ -188,6 +188,7 @@ set(KNISHIO_SOURCES
     src/crypto/shake256.c
     src/crypto/bigint.c
     src/crypto/mlkem.c
+    src/crypto/mldsa.c
     src/crypto/aes_gcm.c
     src/crypto/cipher_hash.c
 
@@ -254,6 +255,15 @@ set(KNISHIO_SOURCES
 # mlkem-native multilevel source file (FIPS 203, builds both 768 and 1024)
 list(APPEND KNISHIO_SOURCES src/crypto/mlkem_native_multilevel.c)
 
+# mldsa-native v2.1.0 (FIPS 204), ML-DSA-87 only, portable C, prefix mldsa87. The unit selects its
+# configuration file by a path relative to mldsa-native's own sources and every other include is
+# relative and quoted, so it needs no include directory and cannot pick up mlkem-native's headers
+# of the same names (sys.h, common.h) through the target's -I list.
+if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/external/mldsa-native/mldsa/mldsa_native.c)
+    message(FATAL_ERROR "external/mldsa-native is missing: run `git submodule update --init external/mldsa-native`")
+endif()
+list(APPEND KNISHIO_SOURCES src/crypto/mldsa_native_unit.c)
+
 # Create shared library
 add_library(knishio-client SHARED ${KNISHIO_SOURCES})
 add_library(KnishIO::Client ALIAS knishio-client)
@@ -310,9 +320,20 @@ endif()
 if(KNISHIO_USE_KCORE)
     find_package(KnishIOCryptoCore 0.2.1 CONFIG REQUIRED)
     message(STATUS "kcore: KnishIOCryptoCore ${KnishIOCryptoCore_VERSION}")
+    # ML-DSA-87 entered kcore in 0.3.0; with an older kcore the vendored mldsa-native signs.
+    if(KnishIOCryptoCore_VERSION VERSION_GREATER_EQUAL 0.3.0)
+        set(KNISHIO_KCORE_HAS_MLDSA ON)
+        message(STATUS "kcore: ML-DSA-87 through kcore")
+    else()
+        set(KNISHIO_KCORE_HAS_MLDSA OFF)
+        message(STATUS "kcore: ML-DSA-87 through the vendored mldsa-native (kcore < 0.3.0)")
+    endif()
     foreach(knishio_lib knishio-client knishio-client-static)
         target_link_libraries(${knishio_lib} PRIVATE KnishIO::kcore-static)
         target_compile_definitions(${knishio_lib} PRIVATE KNISHIO_HAVE_KCORE=1)
+        if(KNISHIO_KCORE_HAS_MLDSA)
+            target_compile_definitions(${knishio_lib} PRIVATE KNISHIO_KCORE_HAS_MLDSA=1)
+        endif()
     endforeach()
     # kcore.h gives kcore_* default visibility, so without this the shared library would
     # re-export the whole kcore API next to the SDK's own.
@@ -610,6 +631,29 @@ if(KNISHIO_BUILD_TESTS)
     add_test(NAME MlkemBackCompat COMMAND mlkem_backcompat)
     set_tests_properties(MlkemBackCompat PROPERTIES LABELS "crypto;pq;compat")
 
+    # ML-DSA-87 against the shared cross-SDK vectors vendored at tests/fixtures/mldsa-vectors.json
+    # (a missing file fails): keygen (incl. NIST ACVP samples), exact deterministic, context and
+    # fixed-rnd signatures, verification (incl. context and ACVP sigVer), and the wallet identity
+    # rule. The backend check makes the kcore lane prove it signed with kcore.
+    add_executable(mldsa_vectors tests/mldsa_vectors.c)
+    target_link_libraries(mldsa_vectors PRIVATE
+        knishio-client-static
+        m
+        ${CMAKE_THREAD_LIBS_INIT}
+    )
+    target_include_directories(mldsa_vectors PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/crypto)
+    target_compile_definitions(mldsa_vectors PRIVATE
+        _GNU_SOURCE
+        KNISHIO_MLDSA_VECTORS_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/mldsa-vectors.json"
+    )
+    if(KNISHIO_USE_KCORE AND KNISHIO_KCORE_HAS_MLDSA)
+        target_compile_definitions(mldsa_vectors PRIVATE KNISHIO_EXPECT_MLDSA_BACKEND="kcore")
+    else()
+        target_compile_definitions(mldsa_vectors PRIVATE KNISHIO_EXPECT_MLDSA_BACKEND="mldsa-native")
+    endif()
+    add_test(NAME MldsaVectors COMMAND mldsa_vectors)
+    set_tests_properties(MldsaVectors PROPERTIES LABELS "crypto;pq;vectors;parity;signature")
+
     # knishio_molecule_from_json() + knishio_molecule_check() must verify a molecule another SDK
     # signed (the frozen JS-signed wotsSignedMetadataMolecule), reject a forged signature or an
     # altered hashed field, and accept every peer's JSON shape. C must also sign that molecule
@@ -809,6 +853,15 @@ if(KNISHIO_BUILD_TESTS)
     )
     target_include_directories(secret_storage_cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_definitions(secret_storage_cli PRIVATE _GNU_SOURCE)
+    # ML-DSA-87 command-line helper for the cross-SDK matrix (scripts/mldsa-matrix.sh).
+    add_executable(mldsa_cli tests/mldsa_cli.c)
+    target_link_libraries(mldsa_cli PRIVATE
+        knishio-client-static
+        m
+        ${CMAKE_THREAD_LIBS_INIT}
+    )
+    target_include_directories(mldsa_cli PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src/crypto)
+    target_compile_definitions(mldsa_cli PRIVATE _GNU_SOURCE)
 endif()
 
 # Documentation
@@ -921,7 +974,7 @@ message(STATUS "  GraphQL Operations: Complete implementation with 15+ queries, 
 find_program(CLANG_TIDY_EXE NAMES clang-tidy HINTS /opt/homebrew/opt/llvm/bin)
 if(CLANG_TIDY_EXE)
     set(KNISHIO_LINT_SOURCES ${KNISHIO_SOURCES})
-    list(FILTER KNISHIO_LINT_SOURCES EXCLUDE REGEX "external/mlkem-native|mlkem_native_multilevel")
+    list(FILTER KNISHIO_LINT_SOURCES EXCLUDE REGEX "external/mlkem-native|mlkem_native_multilevel|external/mldsa-native|mldsa_native_unit")
     list(TRANSFORM KNISHIO_LINT_SOURCES PREPEND "${CMAKE_CURRENT_SOURCE_DIR}/")
     # macOS: the build uses Apple clang (/usr/bin/cc), whose implicit SDK sysroot differs
     # from Homebrew LLVM clang-tidy → pass the SDK sysroot so <stdlib.h> etc. resolve.

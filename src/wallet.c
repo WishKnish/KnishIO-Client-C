@@ -1045,6 +1045,84 @@ knishio_mlkem_param_t knishio_wallet_get_mlkem_param(const knishio_wallet_t *wal
     return wallet->mlkem_param ? wallet->mlkem_param : KNISHIO_MLKEM_1024;
 }
 
+#define KNISHIO_ML_DSA_SEED_DOMAIN_TAG "KnishIO-ML-DSA-87|"
+
+static int hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* ML-DSA-87 seed of a wallet: SHAKE256 over "KnishIO-ML-DSA-87|" + wallet key, 64 hex characters
+ * (32 bytes). The tag keeps it from being a prefix of the ML-KEM seed (SHAKE256 output is
+ * prefix-extendable). Derived per call, never stored; the caller zeroes seed. */
+static knishio_error_t wallet_derive_mldsa_seed(const knishio_wallet_t *wallet,
+                                                uint8_t seed[KNISHIO_MLDSA87_SEED_BYTES]) {
+    if (!wallet) {
+        return KNISHIO_ERROR_NULL_POINTER;
+    }
+    if (!wallet->private_key || wallet->private_key[0] == '\0') {
+        return KNISHIO_ERROR_INVALID_ARGS;
+    }
+    const size_t tag_len = strlen(KNISHIO_ML_DSA_SEED_DOMAIN_TAG);
+    const size_t key_len = strlen(wallet->private_key);
+    char *tagged_key = knishio_malloc(tag_len + key_len + 1);
+    if (!tagged_key) {
+        return KNISHIO_ERROR_MEMORY;
+    }
+    snprintf(tagged_key, tag_len + key_len + 1, "%s%s", KNISHIO_ML_DSA_SEED_DOMAIN_TAG, wallet->private_key);
+    char *seed_hex = NULL;
+    const bool hashed = knishio_generate_secret(tagged_key, KNISHIO_MLDSA87_SEED_BYTES * 2, &seed_hex);
+    free_secret_string(tagged_key);
+    if (!hashed || !seed_hex || strlen(seed_hex) != KNISHIO_MLDSA87_SEED_BYTES * 2) {
+        free_secret_string(seed_hex);
+        return KNISHIO_ERROR_CRYPTO;
+    }
+    knishio_error_t result = KNISHIO_SUCCESS;
+    for (size_t i = 0; i < KNISHIO_MLDSA87_SEED_BYTES; i++) {
+        const int hi = hex_nibble(seed_hex[2 * i]);
+        const int lo = hex_nibble(seed_hex[2 * i + 1]);
+        if (hi < 0 || lo < 0) {
+            result = KNISHIO_ERROR_CRYPTO;
+            break;
+        }
+        seed[i] = (uint8_t)(((unsigned)hi << 4U) | (unsigned)lo);
+    }
+    free_secret_string(seed_hex);
+    if (result != KNISHIO_SUCCESS) {
+        knishio_secure_zero(seed, KNISHIO_MLDSA87_SEED_BYTES);
+    }
+    return result;
+}
+
+knishio_error_t knishio_wallet_mldsa_public_key(const knishio_wallet_t *wallet, uint8_t public_key[2592]) {
+    if (!public_key) {
+        return KNISHIO_ERROR_NULL_POINTER;
+    }
+    uint8_t seed[KNISHIO_MLDSA87_SEED_BYTES];
+    knishio_error_t result = wallet_derive_mldsa_seed(wallet, seed);
+    if (result == KNISHIO_SUCCESS) {
+        result = knishio_mldsa87_public_key_from_seed(seed, public_key);
+        knishio_secure_zero(seed, sizeof seed);
+    }
+    return result;
+}
+
+knishio_error_t knishio_wallet_sign_mldsa(const knishio_wallet_t *wallet, const uint8_t *message,
+                                          size_t message_len, uint8_t signature[4627]) {
+    if (!signature || (!message && message_len != 0)) {
+        return KNISHIO_ERROR_NULL_POINTER;
+    }
+    uint8_t seed[KNISHIO_MLDSA87_SEED_BYTES];
+    knishio_error_t result = wallet_derive_mldsa_seed(wallet, seed);
+    if (result == KNISHIO_SUCCESS) {
+        result = knishio_mldsa87_sign(seed, message, message_len, NULL, 0, signature);
+        knishio_secure_zero(seed, sizeof seed);
+    }
+    return result;
+}
+
 bool knishio_wallet_create_from_params(knishio_wallet_t **wallet,
                                        const char *secret,
                                        const char *bundle,

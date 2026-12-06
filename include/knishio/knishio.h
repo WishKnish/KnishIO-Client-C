@@ -119,6 +119,7 @@ typedef struct {
 #include "knishio/utils/map.h"
 #include "knishio/crypto/shake256.h"
 #include "knishio/crypto/mlkem.h"
+#include "knishio/crypto/mldsa.h"
 #include "knishio/meta.h"
 #include "knishio/exceptions.h"
 #include "knishio/http.h"

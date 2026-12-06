@@ -16,6 +16,26 @@ substantiate a detail, the entry says so instead of guessing.
 
 ## [Unreleased]
 
+### Added
+
+- ML-DSA-87 (FIPS 204) signatures: `include/knishio/crypto/mldsa.h` with
+  `knishio_mldsa87_public_key_from_seed`, `knishio_mldsa87_sign` (pure, hedged: fresh randomness
+  per signature; the private key is the 32-byte seed), `knishio_mldsa87_sign_deterministic` (FIPS
+  204 deterministic variant, `rnd` = 32 zero bytes; FIPS 204 recommends hedged signing where side
+  channels are a concern) and `knishio_mldsa87_verify`. Sign and verify take an optional context
+  string (`context`, `context_len`; at most `KNISHIO_MLDSA87_CONTEXT_MAX_BYTES` = 255 bytes, longer
+  gives `KNISHIO_ERROR_INVALID_ARGS` / `false`). The experimental wallet functions
+  `knishio_wallet_mldsa_public_key` and `knishio_wallet_sign_mldsa` (hedged, empty context) derive
+  the seed as SHAKE256 over `"KnishIO-ML-DSA-87|"` + the wallet key (`KNISHIO_ERROR_INVALID_ARGS`
+  for a wallet without a key); the derivation is not a protocol commitment. The backend is the
+  vendored `external/mldsa-native` submodule (v2.1.0, `c9999d77`, portable C), or kcore when built
+  with `KNISHIO_USE_KCORE=ON` against kcore 0.3.0 or later. The new `MldsaVectors` test checks the
+  shared cross-SDK vectors (`tests/fixtures/mldsa-vectors.json`: key generation, deterministic,
+  fixed-`rnd` and context signatures, verification, wallet identity, NIST ACVP key-generation and
+  verification samples), and the new `mldsa_cli` test helper (`KNISHIO_BUILD_TESTS=ON`) exposes the
+  API to the cross-SDK ML-DSA matrix. Clones need `git submodule update --init` for the new
+  submodule. No molecule or wire format uses ML-DSA.
+
 ## [1.8.0] — 2026-11-17
 
 ### Upgrade notes

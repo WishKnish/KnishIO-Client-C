@@ -21,7 +21,7 @@ Every C code block in this README is compiled and linked against an installed co
 - **libcurl** (HTTP/GraphQL transport) — required
 - **cJSON** (JSON parsing and generation) — required
 - **GMP** (arbitrary-precision arithmetic for key derivation) — required
-- **git** with submodule support: ML-KEM-768 and ML-KEM-1024 come from the vendored `external/mlkem-native` submodule, so clone with `--recursive`
+- **git** with submodule support: ML-KEM-768 and ML-KEM-1024 come from the vendored `external/mlkem-native` submodule and ML-DSA-87 from `external/mldsa-native`, so clone with `--recursive`
 
 Optional, detected by CMake when present and not needed for any documented feature:
 
@@ -56,11 +56,11 @@ These libraries are resolved from the **host system** (via `pkg-config` / `find_
 ### Build, test and install
 
 ```bash
-# --recursive fetches the pinned external/mlkem-native submodule (required for ML-KEM)
+# --recursive fetches the pinned external/mlkem-native and external/mldsa-native submodules (required for ML-KEM and ML-DSA)
 git clone --recursive https://github.com/WishKnish/KnishIO-Client-C.git
 cd KnishIO-Client-C
 # if you cloned without --recursive, or after pulling: fetch/realign the submodule
-git submodule update --init external/mlkem-native
+git submodule update --init external/mlkem-native external/mldsa-native
 
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
@@ -73,7 +73,7 @@ CMake options:
 | Option | Default | Effect |
 |---|---|---|
 | `KNISHIO_BUILD_TESTS` | `ON` | Builds the ctest suite. `c_self_test` (the cross-SDK self-test) is always built. |
-| `KNISHIO_USE_KCORE` | `OFF` | Runs WOTS+ and ML-KEM through the KnishIO Crypto Core (see below). |
+| `KNISHIO_USE_KCORE` | `OFF` | Runs WOTS+, ML-KEM and, with Crypto Core 0.3.0 or later, ML-DSA-87 through the KnishIO Crypto Core (see below). |
 | `KNISHIO_ENABLE_SANITIZERS` | `OFF` | Builds with sanitizers. |
 | `KNISHIO_ENABLE_COVERAGE` | `OFF` | Builds with coverage instrumentation. |
 
@@ -81,7 +81,9 @@ The install puts the headers under `<prefix>/include/knishio/`, the shared libra
 
 > **Vendored crypto pin:** `external/mlkem-native` (ML-KEM-768 and ML-KEM-1024, FIPS 203) is pinned to **v1.2.0 (`0ba906cb`)** from [pq-code-package/mlkem-native](https://github.com/pq-code-package/mlkem-native) — the commit CI builds and the cross-SDK family is aligned to. This pin was advanced from the earlier `cf895dd5 (v1.0.0-116)` to pick up the v1.1.0 security fixes: zeroization of secret `pk`/`sk` buffers on keypair-generation failure, zeroization of the intermediate `pkpv` polynomial vector, a bounded x86_64 rejection-sampling buffer overread, and a hardened (`volatile`) value barrier. The bump is output-preserving — the self-test's ML-KEM768 keygen vector still matches byte-for-byte across all SDKs. Keep your working tree at the pin with `git submodule update --init` (a `git status` showing `M external/mlkem-native` means it has drifted); don't bump it ad hoc, so local builds stay identical to what CI tests and ships. Bump only for a genuine upstream security fix, and only after the full self-test still passes byte-identically.
 
-> **Optional kcore backend:** `-DKNISHIO_USE_KCORE=ON` links the [KnishIO Crypto Core](https://github.com/WishKnish/KnishIO-Crypto-Core) (kcore ≥ 0.2.1) statically and runs the WOTS+ chains (signing and verification), the WOTS+ address (v1 and v2 keys) and ML-KEM-1024/768 through it. Extract a `knishio-crypto-core-<version>-<target>` release package and pass its root: `cmake -S . -B build -DKNISHIO_USE_KCORE=ON -DCMAKE_PREFIX_PATH=/path/to/knishio-crypto-core-0.2.1-linux-arm64-gnu`; the configure log prints `kcore: KnishIOCryptoCore <version>`. Output is byte-identical with the default (OFF) build. Only lowercase-hex keys and signatures of the exact length go to kcore; anything else (for example a peer's malformed OTS) takes the SDK's own SHAKE256 loop, so verification verdicts do not depend on the option. The vendored mlkem-native stays compiled for the OFF build.
+> **Vendored ML-DSA pin:** `external/mldsa-native` (ML-DSA-87, FIPS 204) is pinned to **v2.1.0 (`c9999d77`)** from [pq-code-package/mldsa-native](https://github.com/pq-code-package/mldsa-native), compiled as portable C for ML-DSA-87 only (`src/crypto/mldsa_native_unit.c`). `include/knishio/crypto/mldsa.h` exposes `knishio_mldsa87_public_key_from_seed`, `knishio_mldsa87_sign` (hedged: fresh randomness per signature), `knishio_mldsa87_sign_deterministic` (FIPS 204 deterministic variant; FIPS 204 recommends hedged signing where side channels are a concern) and `knishio_mldsa87_verify`; the private key is the 32-byte seed, signing is pure ML-DSA, and sign and verify take an optional context string of up to 255 bytes (`KNISHIO_MLDSA87_CONTEXT_MAX_BYTES`; longer gives `KNISHIO_ERROR_INVALID_ARGS` / `false`). `knishio_wallet_mldsa_public_key` and `knishio_wallet_sign_mldsa` (experimental, hedged, empty context) derive the wallet's seed as SHAKE256 over `"KnishIO-ML-DSA-87|"` + the wallet key (32 bytes). Signing needs about 122 KiB of stack (117 KiB with the vendored build), close to musl's 128 KiB default thread stack; call it on a thread with at least 256 KiB. With `-DKNISHIO_USE_KCORE=ON` against kcore 0.3.0 or later ML-DSA runs in kcore instead (same mldsa-native code; the configure log prints `kcore: ML-DSA-87 through kcore`); an older kcore keeps the vendored build. The `MldsaVectors` test checks the shared cross-SDK vectors (`tests/fixtures/mldsa-vectors.json`); the `mldsa_cli` test helper (built with `KNISHIO_BUILD_TESTS=ON`) drives the same API for the cross-SDK matrix.
+
+> **Optional kcore backend:** `-DKNISHIO_USE_KCORE=ON` links the [KnishIO Crypto Core](https://github.com/WishKnish/KnishIO-Crypto-Core) (kcore ≥ 0.2.1) statically and runs the WOTS+ chains (signing and verification), the WOTS+ address (v1 and v2 keys), ML-KEM-1024/768 and, with Crypto Core 0.3.0 or later, ML-DSA-87 through it. Extract a `knishio-crypto-core-<version>-<target>` release package and pass its root: `cmake -S . -B build -DKNISHIO_USE_KCORE=ON -DCMAKE_PREFIX_PATH=/path/to/knishio-crypto-core-0.2.1-linux-arm64-gnu`; the configure log prints `kcore: KnishIOCryptoCore <version>`. Output is byte-identical with the default (OFF) build. Only lowercase-hex keys and signatures of the exact length go to kcore; anything else (for example a peer's malformed OTS) takes the SDK's own SHAKE256 loop, so verification verdicts do not depend on the option. The vendored mlkem-native stays compiled for the OFF build.
 
 > **Prebuilt release packages:** the `knishio-client-c-<version>-<platform>.tar.gz` tarballs on the GitHub Releases page are built with kcore (`KNISHIO_USE_KCORE=ON`) and bundle it: `include/kcore.h`, `lib/libkcore.*`, `lib/cmake/KnishIOCryptoCore/` and `lib/pkgconfig/knishio-crypto-core.pc` sit in the same prefix, with kcore's license under `share/licenses/knishio-crypto-core/`, so `find_package(KnishIOClient)` and `pkg-config` resolve kcore without a separate download. Source builds take `-DKNISHIO_USE_KCORE=ON -DCMAKE_PREFIX_PATH=<kcore package>`; OFF is still the default.
 

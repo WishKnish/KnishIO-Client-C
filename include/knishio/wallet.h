@@ -21,6 +21,7 @@
 #include <stdint.h>
 
 #include "knishio/crypto/mlkem.h"
+#include "knishio/crypto/mldsa.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -278,6 +279,20 @@ knishio_mlkem_param_t knishio_wallet_get_mlkem_param(const knishio_wallet_t *wal
 /* Process-wide setter: call during single-threaded initialization, before any thread uses the SDK. */
 bool knishio_wallet_set_default_mlkem_param(knishio_mlkem_param_t param);
 knishio_mlkem_param_t knishio_wallet_get_default_mlkem_param(void);
+
+/**
+ * @brief ML-DSA-87 public key of the wallet (2592 bytes). The seed is SHAKE256 over
+ *        "KnishIO-ML-DSA-87|" + the wallet key, derived per call and never stored.
+ * @return KNISHIO_SUCCESS; KNISHIO_ERROR_INVALID_ARGS when the wallet has no key
+ */
+knishio_error_t knishio_wallet_mldsa_public_key(const knishio_wallet_t *wallet, uint8_t public_key[2592]);
+
+/**
+ * @brief Signs message with the wallet's ML-DSA-87 key (pure, empty context, hedged).
+ * @return KNISHIO_SUCCESS; KNISHIO_ERROR_INVALID_ARGS when the wallet has no key
+ */
+knishio_error_t knishio_wallet_sign_mldsa(const knishio_wallet_t *wallet, const uint8_t *message,
+                                          size_t message_len, uint8_t signature[4627]);
 
 /* Wallet Bundle Management */
 
