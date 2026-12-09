@@ -229,15 +229,23 @@ knishio_error_t knishio_client_request_guest_auth_token(
             if (knishio_auth_token_create(&auth_token, &token_config) == KNISHIO_SUCCESS && auth_token) {
                 knishio_client_set_auth_token(client, auth_token);
             }
-            if (server_pubkey && server_pubkey[0]) {
-                knishio_client_set_cipher_context(client, server_pubkey, guest_wallet);
+            /* A pinned validator key is checked even when the response carries none. */
+            if ((server_pubkey && server_pubkey[0]) || knishio_client_has_validator_key_pin(client)) {
+                error = knishio_client_set_cipher_context(client, server_pubkey, guest_wallet);
             }
         } else {
             auth_result->success = false;
             auth_result->error_message = knishio_strdup(
                 response->errors ? response->errors : "Guest authorization rejected: the response carries no token");
         }
-        *result = auth_result;
+        if (error == KNISHIO_SUCCESS) {
+            *result = auth_result;
+        } else {
+            /* The transport key was refused (pin mismatch, no key) or could not be set: the
+             * sign-in fails and the token it came with is dropped. */
+            knishio_client_clear_auth(client);
+            knishio_request_guest_auth_token_result_free(auth_result);
+        }
     }
 
     cJSON_Delete(root);
@@ -456,8 +464,9 @@ static knishio_error_t knishio_build_profile_auth_result(
 
 /* Bind an accepted authorization to the client: the auth token (pubkey = the signing wallet's
  * address), the validator's ML-KEM pubkey + the signing wallet (which decrypts CipherHash
- * responses; its own token and position are kept), and the requested encryption mode. */
-static void knishio_bind_profile_auth(
+ * responses; its own token and position are kept), and the requested encryption mode. A refused
+ * or unsettable validator key fails the sign-in: the error is returned and the token dropped. */
+static knishio_error_t knishio_bind_profile_auth(
     knishio_client_t* client,
     const knishio_request_profile_auth_token_params_t* params,
     const knishio_wallet_t* source,
@@ -478,12 +487,19 @@ static void knishio_bind_profile_auth(
         }
     }
 
+    knishio_error_t error = KNISHIO_SUCCESS;
     char* server_pubkey = knishio_extract_server_pubkey(response->data);
-    if (server_pubkey) {
-        knishio_client_set_cipher_context(client, server_pubkey, source);
-        knishio_free(server_pubkey);
+    /* A pinned validator key is checked even when the response carries none. */
+    if (server_pubkey || knishio_client_has_validator_key_pin(client)) {
+        error = knishio_client_set_cipher_context(client, server_pubkey, source);
+    }
+    if (server_pubkey) knishio_free(server_pubkey);
+    if (error != KNISHIO_SUCCESS) {
+        knishio_client_clear_auth(client);
+        return error;
     }
     knishio_client_set_encryption(client, params->encrypt);
+    return KNISHIO_SUCCESS;
 }
 
 /* Request profile authentication token.
@@ -536,9 +552,11 @@ knishio_error_t knishio_client_request_profile_auth_token(
         }
         if (auth_result->success && auth_result->token) {
             knishio_log(KNISHIO_LOG_INFO, "Profile auth: token issued for the ContinuID pointer-signed login");
-            knishio_bind_profile_auth(client, params, source, response, auth_result);
-            *result = auth_result;
-            auth_result = NULL;
+            error = knishio_bind_profile_auth(client, params, source, response, auth_result);
+            if (error == KNISHIO_SUCCESS) {
+                *result = auth_result;
+                auth_result = NULL;
+            }
             goto cleanup;
         }
 
@@ -577,7 +595,10 @@ knishio_error_t knishio_client_request_profile_auth_token(
     }
     if (auth_result->success) {
         knishio_log(KNISHIO_LOG_INFO, "Profile auth: token issued for the AUTH-wallet login");
-        knishio_bind_profile_auth(client, params, source, response, auth_result);
+        error = knishio_bind_profile_auth(client, params, source, response, auth_result);
+        if (error != KNISHIO_SUCCESS) {
+            goto cleanup;
+        }
     }
     *result = auth_result;
     auth_result = NULL;

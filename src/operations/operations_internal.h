@@ -78,6 +78,13 @@ knishio_error_t knishio_client_own_bundle(knishio_client_t* client, char** bundl
  */
 knishio_mlkem_param_t knishio_client_mlkem_param(const knishio_client_t* client);
 
+/**
+ * @brief True when a validator key fingerprint is pinned (knishio_client_set_validator_key_fingerprint),
+ *        so a sign-in that returns no validator key must still reach knishio_client_set_cipher_context
+ *        to be refused
+ */
+bool knishio_client_has_validator_key_pin(const knishio_client_t* client);
+
 typedef struct knishio_molecule knishio_molecule_t;
 typedef struct knishio_graphql_response knishio_graphql_response_t;
 

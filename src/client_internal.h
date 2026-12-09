@@ -57,6 +57,8 @@ struct knishio_client {
     knishio_wallet_t *cipher_wallet;    /**< Owned copy of the auth signing wallet's identity */
     int mlkem_parameter_set;            /**< ML-KEM parameter set: 1024 or 768 */
     int ots_version;                    /**< OTS version of keys created from the secret: 1 or 2 */
+    char validator_key_fingerprint[65]; /**< Pinned lowercase hex SHA-256 of the validator's ML-KEM
+                                             key, or "" when no pin is set */
 };
 
 #ifdef __cplusplus

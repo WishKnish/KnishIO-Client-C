@@ -9,12 +9,14 @@
 #include "knishio/crypto/cipher_hash.h"
 #include "knishio/utils/memory.h"
 #include "knishio/utils/encoding.h"
+#include "knishio/error/context.h"
 #include "client_internal.h"
 #include "graphql_internal.h"
 #include "operations/operations_internal.h"
 #include <string.h>
 #include <stdlib.h>
 #include <time.h>
+#include <openssl/evp.h>
 
 /* cJSON (same include guard as src/json/parser.c) for the PQ-transport wrap/unwrap. */
 #ifdef __has_include
@@ -63,6 +65,74 @@ static bool cipher_should_encrypt(const knishio_graphql_operation_t* op) {
     return true;
 }
 
+/* Validator key pin: the lowercase hex SHA-256 of the raw ML-KEM key bytes, the validator's
+ * kem_fingerprint rule. Messages are shared with every SDK. */
+#define KNISHIO_KEY_FINGERPRINT_HEX_LEN 64
+static const char PIN_FORMAT_MESSAGE[] = "validatorKeyFingerprint must be 64 hex characters";
+static const char PIN_MISMATCH_MESSAGE[] = "Validator ML-KEM key does not match the pinned fingerprint";
+static const char PIN_ABSENT_MESSAGE[] = "Validator sent no ML-KEM key; a fingerprint is pinned";
+static const char HEX_DIGITS[] = "0123456789abcdef";
+
+/* Hands an error message to the global error handler (knishio_set_error_handler). */
+static void report_client_error(knishio_error_t code, const char* message) {
+    knishio_error_context_t* ctx = KNISHIO_ERROR_CREATE(code, message);
+    knishio_trigger_error_handler(ctx);
+    knishio_error_context_destroy(ctx);
+}
+
+/* Lowercase value of a hex digit, or '\0' for anything else. */
+static char lower_hex_digit(char c) {
+    if (c >= 'A' && c <= 'F') {
+        return (char)(c - 'A' + 'a');
+    }
+    return ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) ? c : '\0';
+}
+
+/* True when key_b64 is the canonical base64 of a key whose SHA-256 is the pinned fingerprint.
+ * Strict decoding: the string must re-encode to itself, so a non-canonical encoding of the
+ * pinned bytes (stray padding, non-zero trailing bits) is a mismatch. */
+static bool key_matches_pin(const char* key_b64, const char* pin) {
+    unsigned char* raw = NULL;
+    size_t raw_len = 0;
+    char* canonical = NULL;
+    bool match = false;
+    if (knishio_base64_decode(key_b64, &raw, &raw_len) && raw_len > 0
+        && knishio_base64_encode(raw, raw_len, &canonical) && strcmp(canonical, key_b64) == 0) {
+        unsigned char digest[EVP_MAX_MD_SIZE];
+        unsigned int digest_len = 0;
+        if (EVP_Digest(raw, raw_len, digest, &digest_len, EVP_sha256(), NULL) == 1
+            && digest_len * 2 == KNISHIO_KEY_FINGERPRINT_HEX_LEN) {
+            char hex[KNISHIO_KEY_FINGERPRINT_HEX_LEN + 1];
+            for (unsigned int i = 0; i < digest_len; i++) {
+                hex[2 * i] = HEX_DIGITS[digest[i] >> 4];
+                hex[(2 * i) + 1] = HEX_DIGITS[digest[i] & 0x0f];
+            }
+            hex[KNISHIO_KEY_FINGERPRINT_HEX_LEN] = '\0';
+            match = strcmp(hex, pin) == 0;
+        }
+    }
+    if (raw) knishio_free(raw);
+    if (canonical) knishio_free(canonical);
+    return match;
+}
+
+/* KNISHIO_SUCCESS when no pin is set or key_b64 matches it; otherwise reports the reason and
+ * returns KNISHIO_ERROR_AUTHORIZATION_REJECTED. */
+static knishio_error_t check_validator_key(const knishio_client_t* client, const char* key_b64) {
+    if (client->validator_key_fingerprint[0] == '\0') {
+        return KNISHIO_SUCCESS;
+    }
+    if (!key_b64 || key_b64[0] == '\0') {
+        report_client_error(KNISHIO_ERROR_AUTHORIZATION_REJECTED, PIN_ABSENT_MESSAGE);
+        return KNISHIO_ERROR_AUTHORIZATION_REJECTED;
+    }
+    if (!key_matches_pin(key_b64, client->validator_key_fingerprint)) {
+        report_client_error(KNISHIO_ERROR_AUTHORIZATION_REJECTED, PIN_MISMATCH_MESSAGE);
+        return KNISHIO_ERROR_AUTHORIZATION_REJECTED;
+    }
+    return KNISHIO_SUCCESS;
+}
+
 /* Client management implementations */
 knishio_error_t knishio_client_create(knishio_client_t **client, const knishio_client_config_t *config) {
     if (client == NULL || config == NULL) {
@@ -93,6 +163,7 @@ knishio_error_t knishio_client_create(knishio_client_t **client, const knishio_c
     new_client->cipher_wallet = NULL;
     new_client->mlkem_parameter_set = (config->mlkem_parameter_set == 768) ? 768 : 1024;
     new_client->ots_version = config->ots_version == 0 ? KNISHIO_OTS_V2 : config->ots_version;
+    new_client->validator_key_fingerprint[0] = '\0';
     /* The ML-KEM set stays on this client (wallets it builds get it via knishio_client_new_wallet);
      * the process-wide wallet default is not touched, so other clients are unaffected. */
     // Initialize authentication state
@@ -408,12 +479,20 @@ knishio_error_t knishio_client_execute_graphql(
 knishio_error_t knishio_client_set_cipher_context(knishio_client_t* client,
                                                   const char* server_pubkey_b64,
                                                   const knishio_wallet_t* source_wallet) {
-    if (!client || !server_pubkey_b64 || !source_wallet) {
+    if (!client || !source_wallet
+        || (!server_pubkey_b64 && client->validator_key_fingerprint[0] == '\0')) {
         return KNISHIO_ERROR_INVALID_ARGS;
     }
     /* Replace any prior context. */
     if (client->cipher_server_pubkey) { knishio_free(client->cipher_server_pubkey); client->cipher_server_pubkey = NULL; }
     if (client->cipher_wallet)        { knishio_wallet_free(client->cipher_wallet);  client->cipher_wallet = NULL; }
+
+    /* A pinned validator key is checked before anything is stored: a refused key leaves no
+     * transport key, so an encrypted client fails closed rather than using it or the old one. */
+    knishio_error_t pin_error = check_validator_key(client, server_pubkey_b64);
+    if (pin_error != KNISHIO_SUCCESS) {
+        return pin_error;
+    }
 
     client->cipher_server_pubkey = knishio_strdup(server_pubkey_b64);
     if (!client->cipher_server_pubkey) {
@@ -480,6 +559,37 @@ knishio_error_t knishio_client_set_ots_version(knishio_client_t* client, int ots
     }
     client->ots_version = ots_version;
     return KNISHIO_SUCCESS;
+}
+
+knishio_error_t knishio_client_set_validator_key_fingerprint(knishio_client_t* client,
+                                                             const char* hex64) {
+    if (!client) {
+        return KNISHIO_ERROR_INVALID_ARGS;
+    }
+    if (!hex64) {
+        client->validator_key_fingerprint[0] = '\0';
+        return KNISHIO_SUCCESS;
+    }
+    char lowered[KNISHIO_KEY_FINGERPRINT_HEX_LEN + 1];
+    size_t length = 0;
+    while (length < KNISHIO_KEY_FINGERPRINT_HEX_LEN && hex64[length] != '\0') {
+        const char digit = lower_hex_digit(hex64[length]);
+        if (digit == '\0') {
+            break;
+        }
+        lowered[length++] = digit;
+    }
+    if (length != KNISHIO_KEY_FINGERPRINT_HEX_LEN || hex64[length] != '\0') {
+        report_client_error(KNISHIO_ERROR_INVALID_ARGS, PIN_FORMAT_MESSAGE);
+        return KNISHIO_ERROR_INVALID_ARGS;
+    }
+    lowered[length] = '\0';
+    memcpy(client->validator_key_fingerprint, lowered, sizeof(lowered));
+    return KNISHIO_SUCCESS;
+}
+
+bool knishio_client_has_validator_key_pin(const knishio_client_t* client) {
+    return client && client->validator_key_fingerprint[0] != '\0';
 }
 
 knishio_mlkem_param_t knishio_client_mlkem_param(const knishio_client_t* client) {

@@ -26,6 +26,10 @@
 #include "knishio/molecule.h"
 #include "knishio/wallet.h"
 #include "knishio/utils/memory.h"
+#include "knishio/error/context.h"
+#include "client_internal.h"
+#include <stdio.h>
+#include <string.h>
 
 /* Closed loopback port: an attempted request fails fast instead of reaching a real validator. */
 static const char* const TEST_URI = "http://127.0.0.1:1/graphql";
@@ -232,6 +236,173 @@ void test_client_parameter_set_is_per_client(void) {
     knishio_free(secret);
 }
 
+/* Validator key pin fixture, shared with every SDK: the standard base64 of 1,568 bytes of 0x01
+ * ("AQEB" x 522, then "AQE=") and its SHA-256; the wrong fingerprint is that of 1,568 bytes of
+ * 0x02. The key is spelled out here, not produced by the SDK's own encoder. */
+#define PIN_KEY_GROUPS 522
+static const char PIN_KEY_FINGERPRINT[] = "2580b8f4d43523776340a2895a99bcb943f42f6aa46ff7d35692ac7b2113aa8a";
+static const char PIN_WRONG_FINGERPRINT[] = "804da2290fddcb44d163679b0f6f64eeff2b1fc47d44778075fbd3b4c85f178e";
+static const char PIN_MISMATCH_MESSAGE[] = "Validator ML-KEM key does not match the pinned fingerprint";
+static const char PIN_ABSENT_MESSAGE[] = "Validator sent no ML-KEM key; a fingerprint is pinned";
+static const char PIN_FORMAT_MESSAGE[] = "validatorKeyFingerprint must be 64 hex characters";
+
+static char pin_key[(PIN_KEY_GROUPS + 1) * 4 + 1];
+static char captured_message[128];
+static knishio_error_t captured_code;
+
+static void capture_error(const knishio_error_context_t* context, void* user_data) {
+    (void)user_data;
+    captured_code = context->code;
+    snprintf(captured_message, sizeof(captured_message), "%s", context->message ? context->message : "");
+}
+
+/* A client, an AUTH wallet to pass as the signing wallet, and a captured error handler. */
+static knishio_client_t* pin_setup(const char* seed, char** secret, knishio_wallet_t** wallet) {
+    for (size_t i = 0; i < PIN_KEY_GROUPS; i++) {
+        memcpy(pin_key + (i * 4), "AQEB", 4);
+    }
+    memcpy(pin_key + ((size_t)PIN_KEY_GROUPS * 4), "AQE=", 5);
+    captured_message[0] = '\0';
+    captured_code = KNISHIO_SUCCESS;
+    knishio_set_error_handler(capture_error, NULL);
+
+    TEST_ASSERT_TRUE(knishio_generate_secret(seed, 2048, secret));
+    TEST_ASSERT_EQUAL(KNISHIO_SUCCESS, knishio_wallet_create_simple(
+        wallet, *secret, "AUTH", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
+    return make_encrypted_client();
+}
+
+static void pin_teardown(knishio_client_t* client, char* secret, knishio_wallet_t* wallet) {
+    knishio_set_error_handler(NULL, NULL);
+    knishio_client_destroy(client);
+    knishio_wallet_free(wallet);
+    knishio_free(secret);
+}
+
+/* (a) A key whose SHA-256 is the pinned fingerprint is stored; the pin is accepted in either case. */
+void test_validator_key_pin_match_stores_key(void) {
+    char* secret = NULL;
+    knishio_wallet_t* wallet = NULL;
+    knishio_client_t* client = pin_setup("pin-match-seed", &secret, &wallet);
+    char upper[sizeof(PIN_KEY_FINGERPRINT)];
+    for (size_t i = 0; i < sizeof(upper); i++) {
+        upper[i] = (PIN_KEY_FINGERPRINT[i] >= 'a' && PIN_KEY_FINGERPRINT[i] <= 'f')
+            ? (char)(PIN_KEY_FINGERPRINT[i] - 'a' + 'A') : PIN_KEY_FINGERPRINT[i];
+    }
+
+    TEST_ASSERT_EQUAL(KNISHIO_SUCCESS, knishio_client_set_validator_key_fingerprint(client, upper));
+    TEST_ASSERT_EQUAL_STRING(PIN_KEY_FINGERPRINT, client->validator_key_fingerprint);
+    TEST_ASSERT_EQUAL(KNISHIO_SUCCESS, knishio_client_set_cipher_context(client, pin_key, wallet));
+    TEST_ASSERT_EQUAL_STRING(pin_key, client->cipher_server_pubkey);
+    TEST_ASSERT_NOT_NULL(client->cipher_wallet);
+    TEST_ASSERT_EQUAL_STRING("", captured_message);
+
+    pin_teardown(client, secret, wallet);
+}
+
+/* (b) A key that does not match is refused with the shared message, and no key is left stored:
+ * neither the refused one nor the one an earlier sign-in stored. */
+void test_validator_key_pin_mismatch_refuses(void) {
+    char* secret = NULL;
+    knishio_wallet_t* wallet = NULL;
+    knishio_client_t* client = pin_setup("pin-mismatch-seed", &secret, &wallet);
+    TEST_ASSERT_EQUAL(KNISHIO_SUCCESS, knishio_client_set_cipher_context(client, pin_key, wallet));
+
+    TEST_ASSERT_EQUAL(KNISHIO_SUCCESS,
+                      knishio_client_set_validator_key_fingerprint(client, PIN_WRONG_FINGERPRINT));
+    TEST_ASSERT_EQUAL(KNISHIO_ERROR_AUTHORIZATION_REJECTED,
+                      knishio_client_set_cipher_context(client, pin_key, wallet));
+    TEST_ASSERT_EQUAL(KNISHIO_ERROR_AUTHORIZATION_REJECTED, captured_code);
+    TEST_ASSERT_EQUAL_STRING(PIN_MISMATCH_MESSAGE, captured_message);
+    TEST_ASSERT_NULL(client->cipher_server_pubkey);
+    TEST_ASSERT_NULL(client->cipher_wallet);
+
+    /* A non-canonical encoding of the pinned bytes is a mismatch too (strict decoding). */
+    TEST_ASSERT_EQUAL(KNISHIO_SUCCESS,
+                      knishio_client_set_validator_key_fingerprint(client, PIN_KEY_FINGERPRINT));
+    pin_key[sizeof(pin_key) - 3] = 'F';  /* "AQE=" -> "AQF=": same bytes, non-zero trailing bits */
+    TEST_ASSERT_EQUAL(KNISHIO_ERROR_AUTHORIZATION_REJECTED,
+                      knishio_client_set_cipher_context(client, pin_key, wallet));
+    TEST_ASSERT_NULL(client->cipher_server_pubkey);
+
+    /* The refused key never reaches the wire: the encrypted client fails closed. */
+    knishio_graphql_operation_t op = balance_operation();
+    knishio_graphql_response_t* response = NULL;
+    TEST_ASSERT_EQUAL(KNISHIO_ERROR_INVALID_STATE, knishio_client_execute_graphql(client, &op, &response));
+    TEST_ASSERT_NULL(response);
+
+    pin_teardown(client, secret, wallet);
+}
+
+/* (c) With no pin (or a cleared one) any key is stored, as before. */
+void test_validator_key_no_pin_stores_any_key(void) {
+    char* secret = NULL;
+    knishio_wallet_t* wallet = NULL;
+    knishio_client_t* client = pin_setup("pin-none-seed", &secret, &wallet);
+    TEST_ASSERT_EQUAL(KNISHIO_SUCCESS,
+                      knishio_client_set_validator_key_fingerprint(client, PIN_WRONG_FINGERPRINT));
+    TEST_ASSERT_EQUAL(KNISHIO_SUCCESS, knishio_client_set_validator_key_fingerprint(client, NULL));
+
+    TEST_ASSERT_EQUAL(KNISHIO_SUCCESS, knishio_client_set_cipher_context(client, pin_key, wallet));
+    TEST_ASSERT_EQUAL_STRING(pin_key, client->cipher_server_pubkey);
+    TEST_ASSERT_EQUAL(KNISHIO_SUCCESS, knishio_client_set_cipher_context(client, "bm90LWEta2V5", wallet));
+    TEST_ASSERT_EQUAL_STRING("bm90LWEta2V5", client->cipher_server_pubkey);
+    TEST_ASSERT_EQUAL(KNISHIO_ERROR_INVALID_ARGS, knishio_client_set_cipher_context(client, NULL, wallet));
+    TEST_ASSERT_EQUAL_STRING("", captured_message);
+
+    pin_teardown(client, secret, wallet);
+}
+
+/* (d) A pin with no key from the validator (absent or empty) is refused, not skipped. */
+void test_validator_key_pin_absent_key_refuses(void) {
+    char* secret = NULL;
+    knishio_wallet_t* wallet = NULL;
+    knishio_client_t* client = pin_setup("pin-absent-seed", &secret, &wallet);
+    TEST_ASSERT_EQUAL(KNISHIO_SUCCESS,
+                      knishio_client_set_validator_key_fingerprint(client, PIN_KEY_FINGERPRINT));
+
+    TEST_ASSERT_EQUAL(KNISHIO_ERROR_AUTHORIZATION_REJECTED,
+                      knishio_client_set_cipher_context(client, NULL, wallet));
+    TEST_ASSERT_EQUAL_STRING(PIN_ABSENT_MESSAGE, captured_message);
+    TEST_ASSERT_NULL(client->cipher_server_pubkey);
+
+    captured_message[0] = '\0';
+    TEST_ASSERT_EQUAL(KNISHIO_ERROR_AUTHORIZATION_REJECTED,
+                      knishio_client_set_cipher_context(client, "", wallet));
+    TEST_ASSERT_EQUAL_STRING(PIN_ABSENT_MESSAGE, captured_message);
+    TEST_ASSERT_NULL(client->cipher_server_pubkey);
+
+    pin_teardown(client, secret, wallet);
+}
+
+/* (e) A malformed fingerprint is refused at configuration and the previous pin is kept. */
+void test_validator_key_pin_malformed_fingerprint_refused(void) {
+    char* secret = NULL;
+    knishio_wallet_t* wallet = NULL;
+    knishio_client_t* client = pin_setup("pin-format-seed", &secret, &wallet);
+    char short_fp[sizeof(PIN_KEY_FINGERPRINT)];
+    memcpy(short_fp, PIN_KEY_FINGERPRINT, sizeof(short_fp));
+    short_fp[63] = '\0';
+
+    TEST_ASSERT_EQUAL(KNISHIO_ERROR_INVALID_ARGS, knishio_client_set_validator_key_fingerprint(client, short_fp));
+    TEST_ASSERT_EQUAL_STRING(PIN_FORMAT_MESSAGE, captured_message);
+    TEST_ASSERT_EQUAL_STRING("", client->validator_key_fingerprint);
+
+    TEST_ASSERT_EQUAL(KNISHIO_SUCCESS,
+                      knishio_client_set_validator_key_fingerprint(client, PIN_KEY_FINGERPRINT));
+    char bad_fp[sizeof(PIN_KEY_FINGERPRINT) + 1];
+    memcpy(bad_fp, PIN_KEY_FINGERPRINT, sizeof(PIN_KEY_FINGERPRINT));
+    bad_fp[10] = 'g';
+    TEST_ASSERT_EQUAL(KNISHIO_ERROR_INVALID_ARGS, knishio_client_set_validator_key_fingerprint(client, bad_fp));
+    memcpy(bad_fp, PIN_KEY_FINGERPRINT, sizeof(PIN_KEY_FINGERPRINT));
+    bad_fp[64] = 'a';
+    bad_fp[65] = '\0';
+    TEST_ASSERT_EQUAL(KNISHIO_ERROR_INVALID_ARGS, knishio_client_set_validator_key_fingerprint(client, bad_fp));
+    TEST_ASSERT_EQUAL_STRING(PIN_KEY_FINGERPRINT, client->validator_key_fingerprint);
+
+    pin_teardown(client, secret, wallet);
+}
+
 void test_encrypted_transport_suite(void) {
     RUN_TEST(test_encrypted_transport_missing_keys_fails_closed);
     RUN_TEST(test_encrypted_transport_encryption_failure_fails_closed);
@@ -240,4 +411,9 @@ void test_encrypted_transport_suite(void) {
     RUN_TEST(test_plaintext_client_is_unaffected);
     RUN_TEST(test_encrypted_transport_wrong_parameter_set_fails_closed);
     RUN_TEST(test_client_parameter_set_is_per_client);
+    RUN_TEST(test_validator_key_pin_match_stores_key);
+    RUN_TEST(test_validator_key_pin_mismatch_refuses);
+    RUN_TEST(test_validator_key_no_pin_stores_any_key);
+    RUN_TEST(test_validator_key_pin_absent_key_refuses);
+    RUN_TEST(test_validator_key_pin_malformed_fingerprint_refused);
 }

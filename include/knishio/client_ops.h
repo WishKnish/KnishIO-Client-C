@@ -278,7 +278,9 @@ knishio_error_t knishio_client_execute_graphql(
 /* PQ-transport (Phase E): ML-KEM CipherHash encrypted transport.
  * set_cipher_context supplies the validator's ML-KEM pubkey (base64) + the auth signing wallet (its
  * pubkey for hashShare + its raw private key for response decryption); set/switch_encryption toggle
- * the encrypted transport on the active session. Set once at auth. */
+ * the encrypted transport on the active session. Set once at auth. With a validator key pin
+ * (knishio_client_set_validator_key_fingerprint), a key that is absent or does not match is
+ * refused with KNISHIO_ERROR_AUTHORIZATION_REJECTED and no transport key is left stored. */
 knishio_error_t knishio_client_set_cipher_context(knishio_client_t* client,
                                                   const char* server_pubkey_b64,
                                                   const knishio_wallet_t* source_wallet);

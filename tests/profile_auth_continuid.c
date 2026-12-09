@@ -843,6 +843,74 @@ static void case_encrypted_session_mutation(const char *bundle, cipher_reply_kin
     knishio_wallet_free(w);
 }
 
+/* Validator key pin on a real login: a refused key fails the sign-in with
+ * KNISHIO_ERROR_AUTHORIZATION_REJECTED, returns no result, leaves no auth token, and a refused
+ * pointer-signed login does not fall back to a second proposal. The key is the shared fixture
+ * (1,568 bytes of 0x01, base64 "AQEB" x 522 + "AQE=") with its fingerprint. */
+static const char *const PIN_FINGERPRINT =
+    "2580b8f4d43523776340a2895a99bcb943f42f6aa46ff7d35692ac7b2113aa8a";
+static const char *const PIN_WRONG_FINGERPRINT =
+    "804da2290fddcb44d163679b0f6f64eeff2b1fc47d44778075fbd3b4c85f178e";
+
+static void case_pinned_login(const char *label, const char *cid_reply, const char *login_reply,
+                              const char *fingerprint, knishio_error_t expected) {
+    printf("validator key pin: %s\n", label);
+    stub_server_t s;
+    if (!server_start(&s)) { check(false, "stub server starts", NULL); return; }
+    s.continuid_reply = cid_reply;
+    s.propose_replies[0] = login_reply;
+    s.propose_reply_count = 1;
+
+    knishio_client_t *client = make_client(&s);
+    knishio_error_t pin_err = knishio_client_set_validator_key_fingerprint(client, fingerprint);
+    knishio_request_profile_auth_token_params_t params = { .secret = g_secret, .encrypt = true };
+    knishio_request_profile_auth_token_result_t *result = NULL;
+    knishio_error_t err = knishio_client_request_profile_auth_token(client, &params, &result);
+
+    char detail[160];
+    snprintf(detail, sizeof(detail), "pin=%d err=%d (%s) proposals=%zu result=%s token=%s", (int)pin_err,
+             (int)err, knishio_error_to_string(err), s.propose_count, result ? "set" : "NULL",
+             knishio_client_get_auth_token(client) ? "set" : "NULL");
+    if (expected == KNISHIO_SUCCESS) {
+        check(pin_err == KNISHIO_SUCCESS && err == KNISHIO_SUCCESS && result && result->success
+                  && knishio_client_get_auth_token(client) && s.propose_count == 1,
+              "the login succeeds and keeps its token", detail);
+    } else {
+        check(pin_err == KNISHIO_SUCCESS && err == expected && result == NULL
+                  && knishio_client_get_auth_token(client) == NULL && s.propose_count == 1,
+              "the login fails with the refusal, no result, no token, no second proposal", detail);
+    }
+
+    if (result) knishio_request_profile_auth_token_result_free(result);
+    knishio_client_destroy(client);
+    server_stop(&s);
+}
+
+static void cases_pinned_login(const char *bundle) {
+    char key[(522 + 1) * 4 + 1];
+    for (size_t i = 0; i < 522; i++) memcpy(key + (i * 4), "AQEB", 4);
+    memcpy(key + ((size_t)522 * 4), "AQE=", 5);
+    char *keyed = accepted_reply_with_key(key);
+
+    knishio_wallet_t *w = NULL;
+    knishio_wallet_create_simple(&w, g_secret, "USER", POINTER_POSITION);
+    char *pointer = continuid_reply("USER", POINTER_POSITION, w->address, bundle);
+
+    case_pinned_login("AUTH login, matching key", GENESIS_REPLY, keyed, PIN_FINGERPRINT, KNISHIO_SUCCESS);
+    case_pinned_login("AUTH login, mismatched key", GENESIS_REPLY, keyed, PIN_WRONG_FINGERPRINT,
+                      KNISHIO_ERROR_AUTHORIZATION_REJECTED);
+    case_pinned_login("AUTH login, no key in the reply", GENESIS_REPLY, ACCEPTED_REPLY, PIN_FINGERPRINT,
+                      KNISHIO_ERROR_AUTHORIZATION_REJECTED);
+    case_pinned_login("pointer-signed login, mismatched key", pointer, keyed, PIN_WRONG_FINGERPRINT,
+                      KNISHIO_ERROR_AUTHORIZATION_REJECTED);
+    case_pinned_login("pointer-signed login, matching key", pointer, keyed, PIN_FINGERPRINT,
+                      KNISHIO_SUCCESS);
+
+    cJSON_free(pointer);
+    knishio_wallet_free(w);
+    free(keyed);
+}
+
 int main(void) {
     printf("profile auth from the ContinuID pointer (SDK %s)\n", KNISHIO_VERSION_STRING);
     if (!knishio_generate_secret("profile-auth-continuid-test", 2048, &g_secret)) {
@@ -882,6 +950,8 @@ int main(void) {
     case_encrypted_session_mutation(bundle, REPLY_ACCEPTED, "the decrypted reply accepts");
     case_encrypted_session_mutation(bundle, REPLY_GRAPHQL_ERROR, "the decrypted reply has errors");
     case_encrypted_session_mutation(bundle, REPLY_UNDECRYPTABLE, "the reply cannot be decrypted");
+
+    cases_pinned_login(bundle);
 
     free(bundle);
     free(g_secret);

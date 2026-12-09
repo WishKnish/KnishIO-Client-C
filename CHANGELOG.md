@@ -16,6 +16,20 @@ substantiate a detail, the entry says so instead of guessing.
 
 ## [Unreleased]
 
+### Added
+
+- Validator key pin: `knishio_client_set_validator_key_fingerprint(client, hex64)` (64 hex
+  characters, the lowercase hex SHA-256 of the validator's raw ML-KEM public key, as the validator
+  computes its `kem_fingerprint`; NULL clears it). With a pin set,
+  `knishio_client_set_cipher_context` returns `KNISHIO_ERROR_AUTHORIZATION_REJECTED` for a key that
+  is absent, not canonical base64 or of another fingerprint, and stores no key. The config struct
+  is unchanged.
+
+### Changed
+
+- The guest and profile sign-ins now return the result of setting the transport key (before, it
+  was ignored). A refused or unsettable key fails the sign-in and clears the token it brought.
+
 ## [1.9.0] — 2026-12-08
 
 ### Added

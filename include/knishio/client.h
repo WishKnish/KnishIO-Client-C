@@ -114,6 +114,20 @@ int knishio_client_get_ots_version(const knishio_client_t* client);
  */
 knishio_error_t knishio_client_set_ots_version(knishio_client_t* client, int ots_version);
 
+/**
+ * @brief Pin the validator's ML-KEM public key by its fingerprint
+ *
+ * The fingerprint is the hex SHA-256 of the raw key bytes (the validator's kem_fingerprint).
+ * While a pin is set, knishio_client_set_cipher_context refuses a key that is absent, not
+ * strict base64, or whose fingerprint differs, with KNISHIO_ERROR_AUTHORIZATION_REJECTED; the
+ * refused key is not stored. The sign-in calls return that error.
+ * @param hex64 64 hex characters, either case (stored lowercase), or NULL to clear the pin
+ * @return KNISHIO_SUCCESS, or KNISHIO_ERROR_INVALID_ARGS for a NULL client or a malformed
+ *         fingerprint (the message goes to the global error handler; the old pin is kept)
+ */
+knishio_error_t knishio_client_set_validator_key_fingerprint(knishio_client_t* client,
+                                                             const char* hex64);
+
 #ifdef __cplusplus
 }
 #endif
