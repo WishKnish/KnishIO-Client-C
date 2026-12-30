@@ -223,7 +223,7 @@ knishio_error_t knishio_client_create_token(
     if (error != KNISHIO_SUCCESS) {
         goto cleanup;
     }
-    error = knishio_molecule_sign(molecule, source->bundle_hash, false, true);
+    error = knishio_client_sign_molecule(client, molecule, source->bundle_hash);
     if (error != KNISHIO_SUCCESS) {
         goto cleanup;
     }
@@ -570,7 +570,7 @@ knishio_error_t knishio_client_replenish_token(
                                     knishio_client_get_cell_slug(client), NULL);
     if (error == KNISHIO_SUCCESS) error = knishio_molecule_init_replenish(molecule, credited, amount, units, unit_count);
     if (error == KNISHIO_SUCCESS) error = knishio_molecule_generate_hash(molecule);
-    if (error == KNISHIO_SUCCESS) error = knishio_molecule_sign(molecule, source->bundle_hash, false, true);
+    if (error == KNISHIO_SUCCESS) error = knishio_client_sign_molecule(client, molecule, source->bundle_hash);
     if (error == KNISHIO_SUCCESS) {
         error = knishio_client_submit_molecule(client, molecule, "ReplenishToken", CREATE_TOKEN_MUTATION, &response);
     }
@@ -673,7 +673,7 @@ knishio_error_t knishio_client_fuse_token(
                                                  fused_count, new_token_unit);
     }
     if (error == KNISHIO_SUCCESS) error = knishio_molecule_generate_hash(molecule);
-    if (error == KNISHIO_SUCCESS) error = knishio_molecule_sign(molecule, user->bundle_hash, false, true);
+    if (error == KNISHIO_SUCCESS) error = knishio_client_sign_molecule(client, molecule, user->bundle_hash);
     if (error == KNISHIO_SUCCESS) {
         error = knishio_client_submit_molecule(client, molecule, "FuseToken", CREATE_TOKEN_MUTATION, &response);
     }

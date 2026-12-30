@@ -41,6 +41,8 @@
 #include "knishio/utils/memory.h"
 #include "operations/operations_internal.h"
 
+#include "echo_hash.h"
+
 static int g_failures = 0;
 
 #ifndef KNISHIO_OTS_V2_VECTORS_PATH
@@ -329,6 +331,7 @@ static void *stub_serve(void *arg) {
         }
         char *body = stub_read_request(fd);
         const char *reply = "{\"errors\":[{\"message\":\"unscripted request\"}]}";
+        char *echoed = NULL;
         pthread_mutex_lock(&s->lock);
         if (body && strstr(body, "QueryContinuId")) {
             reply = s->continuid_reply;
@@ -337,7 +340,8 @@ static void *stub_serve(void *arg) {
         } else if (body && strstr(body, "QueryWalletList")) {
             reply = "{\"data\":{\"Wallet\":[]}}";
         } else if (body && strstr(body, "ProposeMolecule")) {
-            reply = STUB_ACCEPTED;
+            echoed = echo_molecular_hash(STUB_ACCEPTED, body);
+            reply = echoed;
             if (s->proposal_count < STUB_MAX_REQUESTS) {
                 s->proposals[s->proposal_count++] = body;
                 body = NULL;
@@ -352,6 +356,7 @@ static void *stub_serve(void *arg) {
         if (stub_send_all(fd, head, (size_t)head_len)) {
             stub_send_all(fd, reply, strlen(reply));
         }
+        cJSON_free(echoed);
         close(fd);
     }
     return NULL;
@@ -405,13 +410,14 @@ static void stub_stop(stub_t *s) {
     pthread_mutex_destroy(&s->lock);
 }
 
-/* {"data":{"ContinuId":{...}}} for a USER wallet at position with address. */
-static char *continuid_reply(const char *position, const char *address) {
+/* {"data":{"ContinuId":{...}}} for the bundle's USER wallet at position with address. */
+static char *continuid_reply(const char *bundle, const char *position, const char *address) {
     cJSON *root = cJSON_CreateObject();
     cJSON *cid = cJSON_AddObjectToObject(cJSON_AddObjectToObject(root, "data"), "ContinuId");
     cJSON_AddStringToObject(cid, "position", position);
     cJSON_AddStringToObject(cid, "address", address);
     cJSON_AddStringToObject(cid, "tokenSlug", "USER");
+    cJSON_AddStringToObject(cid, "bundleHash", bundle);
     cJSON_AddNullToObject(cid, "pubkey");
     cJSON_AddNullToObject(cid, "characters");
     char *text = cJSON_PrintUnformatted(root);
@@ -621,7 +627,7 @@ static int run_client(void) {
     }
 
     /* ContinuID head derived at v2, read by a v1 client */
-    char *head_v2 = continuid_reply(position, w2->address);
+    char *head_v2 = continuid_reply(w2->bundle_hash, position, w2->address);
     if (stub_start(&s, head_v2)) {
         client = client_at(&s, 1, secret);
         err = client ? knishio_client_get_source_wallet_continuid(client, "USER", &source) : KNISHIO_ERROR_INVALID_STATE;
@@ -657,10 +663,14 @@ static int run_client(void) {
     char token_position[65];
     memset(token_position, 'd', 64); token_position[64] = '\0';
     knishio_wallet_t *t1 = NULL;
-    char *head_v1 = continuid_reply(position, w1->address);
+    char v1_position[65];
+    memset(v1_position, 'c', 64); v1_position[64] = '\0';
+    knishio_wallet_t *v1_head = NULL;
+    const bool v1_derived = knishio_wallet_create_with_ots_version(&v1_head, secret, "USER", v1_position, KNISHIO_OTS_V1);
+    char *head_v1 = v1_derived ? continuid_reply(w1->bundle_hash, v1_position, v1_head->address) : NULL;
     char *balance_v1 = knishio_wallet_create_with_ots_version(&t1, secret, "OTSV2", token_position, KNISHIO_OTS_V1)
         ? balance_reply(t1->bundle_hash, "OTSV2", token_position, t1->address, "10") : NULL;
-    if (balance_v1 && stub_start_with_balance(&s, head_v1, balance_v1)) {
+    if (balance_v1 && head_v1 && stub_start_with_balance(&s, head_v1, balance_v1)) {
         client = client_at(&s, 2, secret);
         knishio_request_profile_auth_token_params_t auth = { .secret = secret, .encrypt = false };
         knishio_request_profile_auth_token_result_t *result = NULL;
@@ -668,13 +678,23 @@ static int run_client(void) {
         knishio_molecule_t *m = proposed_molecule(&s, 0);
         const knishio_atom_t *a0 = (m && m->atom_count > 0) ? m->atoms[0] : NULL;
         const knishio_atom_t *head = isotope_atom(m, KNISHIO_ISOTOPE_I);
-        check(err == KNISHIO_SUCCESS && a0 && same(a0->token, "USER") && same(a0->position, position)
-                  && same(a0->wallet_address, w1->address)
-                  && head && same(head->token, "USER") && !same(head->position, position)
+        check(err == KNISHIO_SUCCESS && a0 && same(a0->token, "USER") && same(a0->position, v1_position)
+                  && same(a0->wallet_address, v1_head->address)
+                  && head && same(head->token, "USER") && !same(head->position, v1_position)
                   && address_at(secret, "USER", head->position, KNISHIO_OTS_V2, head->wallet_address),
               "(m1) a v2 client signs in from a v1 ContinuID head and registers a v2 head", NULL);
         knishio_molecule_free_deep(m);
         knishio_request_profile_auth_token_result_free(result);
+
+        /* The accepted sign-in moved the head; here to another v1 key. */
+        char next_position[65];
+        memset(next_position, 'e', 64); next_position[64] = '\0';
+        knishio_wallet_t *next = NULL;
+        bool derived = knishio_wallet_create_with_ots_version(&next, secret, "USER", next_position, KNISHIO_OTS_V1);
+        char *head_v1_next = derived ? continuid_reply(next->bundle_hash, next_position, next->address) : NULL;
+        pthread_mutex_lock(&s.lock);
+        if (head_v1_next) s.continuid_reply = head_v1_next;
+        pthread_mutex_unlock(&s.lock);
 
         char meta_key[] = "k", meta_value[] = "v";
         knishio_meta_t pair = { .key = meta_key, .value = meta_value };
@@ -686,8 +706,8 @@ static int run_client(void) {
         m = proposed_molecule(&s, 1);
         a0 = (m && m->atom_count > 0) ? m->atoms[0] : NULL;
         head = isotope_atom(m, KNISHIO_ISOTOPE_I);
-        check(err == KNISHIO_SUCCESS && a0 && same(a0->position, position) && same(a0->wallet_address, w1->address)
-                  && head && !same(head->position, position)
+        check(err == KNISHIO_SUCCESS && derived && a0 && same(a0->position, next_position)
+                  && same(a0->wallet_address, next->address) && head && !same(head->position, next_position)
                   && address_at(secret, "USER", head->position, KNISHIO_OTS_V2, head->wallet_address),
               "(m2) create_meta at a v2 client signs from the v1 head and registers a v2 head", detail);
         knishio_molecule_free_deep(m);
@@ -717,25 +737,38 @@ static int run_client(void) {
 
         client = client_at(&s, 1, secret);
         result = NULL;
+        char last_position[65];
+        memset(last_position, 'f', 64); last_position[64] = '\0';
+        knishio_wallet_t *last = NULL;
+        derived = knishio_wallet_create_with_ots_version(&last, secret, "USER", last_position, KNISHIO_OTS_V1);
+        char *head_v1_last = derived ? continuid_reply(last->bundle_hash, last_position, last->address) : NULL;
+        pthread_mutex_lock(&s.lock);
+        if (head_v1_last) s.continuid_reply = head_v1_last;
+        pthread_mutex_unlock(&s.lock);
         err = client ? knishio_client_request_profile_auth_token(client, &auth, &result) : KNISHIO_ERROR_INVALID_STATE;
         m = proposed_molecule(&s, 3);
         head = isotope_atom(m, KNISHIO_ISOTOPE_I);
-        check(err == KNISHIO_SUCCESS && head && !same(head->position, position)
+        check(err == KNISHIO_SUCCESS && derived && head && !same(head->position, last_position)
                   && address_at(secret, "USER", head->position, KNISHIO_OTS_V1, head->wallet_address),
               "a v1 client keeps a v1 identity's new ContinuID head at v1", NULL);
         knishio_molecule_free_deep(m);
         knishio_request_profile_auth_token_result_free(result);
         if (client) knishio_client_destroy(client);
         stub_stop(&s);
+        cJSON_free(head_v1_last);
+        knishio_wallet_free(last);
+        cJSON_free(head_v1_next);
+        knishio_wallet_free(next);
     } else {
         check(false, "stub server starts", NULL);
     }
     cJSON_free(head_v1);
+    knishio_wallet_free(v1_head);
     cJSON_free(balance_v1);
     if (t1) knishio_wallet_free(t1);
 
     /* ContinuID head this secret does not derive */
-    char *head_unrelated = continuid_reply(position, unrelated);
+    char *head_unrelated = continuid_reply(w1->bundle_hash, position, unrelated);
     if (stub_start(&s, head_unrelated)) {
         client = client_at(&s, 1, secret);
         g_last_error[0] = '\0';
@@ -748,11 +781,8 @@ static int run_client(void) {
         knishio_request_profile_auth_token_params_t auth = { .secret = secret, .encrypt = false };
         knishio_request_profile_auth_token_result_t *result = NULL;
         err = client ? knishio_client_request_profile_auth_token(client, &auth, &result) : KNISHIO_ERROR_INVALID_STATE;
-        knishio_molecule_t *m = proposed_molecule(&s, 0);
-        const knishio_atom_t *a0 = (m && m->atom_count > 0) ? m->atoms[0] : NULL;
-        check(err == KNISHIO_SUCCESS && s.proposal_count == 1 && a0 && same(a0->token, "AUTH"),
-              "the login falls back to an AUTH wallet for an underivable pointer", NULL);
-        knishio_molecule_free_deep(m);
+        check(err == KNISHIO_ERROR_WALLET_MISMATCH && s.proposal_count == 0 && !result,
+              "the login stops at an underivable pointer, proposing nothing", NULL);
         knishio_request_profile_auth_token_result_free(result);
 
         knishio_wallet_list_result_t *list = NULL;

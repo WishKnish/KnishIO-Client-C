@@ -13,6 +13,7 @@
 #include "knishio/wallet.h"
 #include "knishio/http.h"
 #include "knishio/storage/provider.h"
+#include "proposal_internal.h"
 #include <stdint.h>
 #include <stdbool.h>
 

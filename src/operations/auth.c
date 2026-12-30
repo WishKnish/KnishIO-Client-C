@@ -258,28 +258,6 @@ knishio_error_t knishio_client_request_guest_auth_token(
     return error;
 }
 
-/* Validator reason for a ProposeMolecule outcome (data.ProposeMolecule.reason), else the GraphQL
- * errors. Malloc'd (caller frees), or NULL. */
-static char* knishio_extract_propose_reason(const knishio_graphql_response_t* response) {
-    char* reason = NULL;
-    knishio_json_t* json = response->data ? knishio_json_parse(response->data, NULL) : NULL;
-    if (json) {
-        knishio_json_t* node = knishio_json_get_path(json, "data.ProposeMolecule.reason");
-        if (node) {
-            const char* s = knishio_json_get_string(node);
-            if (s && s[0]) {
-                reason = knishio_strdup(s);
-            }
-            knishio_json_free(node);
-        }
-        knishio_json_free(json);
-    }
-    if (!reason && response->errors) {
-        reason = knishio_strdup(response->errors);
-    }
-    return reason;
-}
-
 /* Build, sign and propose one authorization molecule (mirrors JS Molecule.initAuthorization): a
  * U-atom signed by `source` (meta encrypt/pubkey/walletPubkey/characters) + a ContinuID I-atom to a
  * USER remainder at a FRESH random position, which designates the bundle's next chain head (JS
@@ -288,13 +266,12 @@ static knishio_error_t knishio_propose_profile_auth(
     knishio_client_t* client,
     knishio_wallet_t* source,
     bool encrypt,
+    knishio_proposal_verdict_t* verdict,
     knishio_graphql_response_t** response
 ) {
     knishio_wallet_t* remainder = NULL;
     char* remainder_position = NULL;
     knishio_molecule_t* molecule = NULL;
-    char* molecule_json = NULL;
-    char* variables = NULL;
     knishio_error_t error = KNISHIO_SUCCESS;
 
     if (!knishio_generate_position(&remainder_position)) {
@@ -326,115 +303,21 @@ static knishio_error_t knishio_propose_profile_auth(
         goto cleanup;
     }
     /* U-isotope is OTS-exempt at the validator, but JS signs (sets otsFragment) — harmless + faithful. */
-    error = knishio_molecule_sign(molecule, source->bundle_hash, false, true);
+    error = knishio_client_sign_molecule(client, molecule, source->bundle_hash);
     if (error != KNISHIO_SUCCESS) {
         goto cleanup;
     }
 
-    error = knishio_molecule_to_json(molecule, &molecule_json);
-    if (error != KNISHIO_SUCCESS) {
-        goto cleanup;
-    }
-    {
-        size_t var_len = strlen(molecule_json) + 32;
-        variables = knishio_malloc(var_len);
-        if (!variables) {
-            error = KNISHIO_ERROR_MEMORY;
-            goto cleanup;
-        }
-        snprintf(variables, var_len, "{\"molecule\":%s}", molecule_json);
-    }
-
-    {
-        knishio_graphql_operation_t operation = {
-            .name = "ProposeMolecule",
-            .query = REQUEST_AUTHORIZATION_MUTATION,
-            .variables_json = variables,
-            .requires_auth = false,  /* U-isotope ProposeMolecule is PUBLIC */
-            .is_mutation = true
-        };
-        /* Submit through a proper graphql client (slice 2a/2b-i: TLS + X-Auth-Token aware). */
-        error = knishio_client_execute_graphql(client, &operation, response);
-    }
+    /* U-isotope ProposeMolecule is PUBLIC: no session needed. */
+    error = knishio_client_propose_signed(client, molecule, "ProposeMolecule", REQUEST_AUTHORIZATION_MUTATION,
+                                          false, verdict, response);
 
 cleanup:
-    if (variables) knishio_free(variables);
-    if (molecule_json) knishio_free(molecule_json);
     /* The molecule owns the U and I atoms init_authorization built; the wallets stay ours. */
     if (molecule) knishio_molecule_free_deep(molecule);
     if (remainder) knishio_wallet_free(remainder);
     if (remainder_position) knishio_free(remainder_position);
     return error;
-}
-
-/* The identity's ContinuID pointer as a signing wallet: the USER wallet derived from `secret` at
- * the position ContinuId(bundle, USER) returns, at the OTS version its ledger address was derived
- * at (the client's version when the address is absent). *pointer is NULL (no error) when there is
- * no pointer — genesis, an empty position, a non-USER wallet — or neither OTS version derives the
- * validator's address. Query and transport errors propagate. */
-static knishio_error_t knishio_resolve_continuid_signer(
-    knishio_client_t* client,
-    const char* secret,
-    knishio_wallet_t** pointer
-) {
-    *pointer = NULL;
-    const char* bundle = knishio_client_get_bundle(client);
-    if (!bundle) {
-        return KNISHIO_ERROR_INVALID_STATE;
-    }
-
-    /* Public query (requires_auth=false, CipherHash-bypassed on a client that has never
-     * authenticated), sent with token USER: without the filter the validator falls back to the
-     * bundle's newest wallet of ANY token when the bundle has no ContinuID meta. */
-    knishio_continuId_result_t* cid = NULL;
-    knishio_error_t error = knishio_client_query_continuId(client, bundle, &cid);
-    if (error != KNISHIO_SUCCESS) {
-        return error;
-    }
-    if (!cid->success) {
-        knishio_log(KNISHIO_LOG_WARN, "Profile auth: ContinuID query failed: %s",
-                    cid->error_message ? cid->error_message : "unknown error");
-        knishio_continuId_result_free(cid);
-        return KNISHIO_ERROR_INVALID_RESPONSE;
-    }
-
-    const knishio_wallet_t* head = cid->wallet;
-    if (head && head->token && strcmp(head->token, "USER") == 0
-        && head->position && head->position[0]) {
-        /* The pointer wallet's OTS version is the one its ledger address was derived at. */
-        const int client_ots_version = knishio_client_get_ots_version(client);
-        const int pointer_ots_version = (head->address && head->address[0])
-            ? knishio_detect_ots_version(secret, "USER", head->position, head->address, client_ots_version)
-            : client_ots_version;
-        if (pointer_ots_version == 0) {
-            knishio_log(KNISHIO_LOG_INFO,
-                        "Profile auth: ContinuID address differs from the secret's USER wallet; "
-                        "signing from a fresh AUTH wallet");
-            knishio_continuId_result_free(cid);
-            return KNISHIO_SUCCESS;
-        }
-        knishio_wallet_t* signer = NULL;
-        error = knishio_wallet_create_with_ots_version(&signer, secret, "USER", head->position,
-                                                       pointer_ots_version)
-            ? KNISHIO_SUCCESS : KNISHIO_ERROR_CRYPTO;
-        if (error == KNISHIO_SUCCESS) {
-            const knishio_mlkem_param_t param =
-                (knishio_client_get_mlkem_parameter_set(client) == 768) ? KNISHIO_MLKEM_768 : KNISHIO_MLKEM_1024;
-            if (knishio_wallet_get_mlkem_param(signer) != param
-                && !knishio_wallet_set_mlkem_param(signer, param)) {
-                error = KNISHIO_ERROR_CRYPTO;
-            }
-        }
-        if (error != KNISHIO_SUCCESS) {
-            if (signer) knishio_wallet_free(signer);
-            knishio_continuId_result_free(cid);
-            return error;
-        }
-        *pointer = signer;
-    }
-
-    knishio_continuId_result_free(cid);
-    return KNISHIO_SUCCESS;
 }
 
 /* Turn a ProposeMolecule response into the caller's result (no client side effects). */
@@ -502,6 +385,67 @@ static knishio_error_t knishio_bind_profile_auth(
     return KNISHIO_SUCCESS;
 }
 
+/* One sign-in proposal signed by `source`, and on acceptance the session bound to the client. */
+static knishio_error_t knishio_sign_in_with(
+    knishio_client_t* client,
+    const knishio_request_profile_auth_token_params_t* params,
+    knishio_wallet_t* source,
+    knishio_proposal_verdict_t* verdict,
+    knishio_request_profile_auth_token_result_t** result
+) {
+    knishio_graphql_response_t* response = NULL;
+    knishio_request_profile_auth_token_result_t* auth_result = NULL;
+    knishio_error_t error = knishio_propose_profile_auth(client, source, params->encrypt, verdict, &response);
+    if (error == KNISHIO_SUCCESS) {
+        error = knishio_build_profile_auth_result(response, &auth_result);
+    }
+    if (error == KNISHIO_SUCCESS && auth_result->success) {
+        knishio_log(KNISHIO_LOG_INFO, "Profile auth: the login signed by the %s wallet was accepted", source->token);
+        error = knishio_bind_profile_auth(client, params, source, response, auth_result);
+    }
+    knishio_graphql_response_free(response);
+    if (error != KNISHIO_SUCCESS) {
+        knishio_request_profile_auth_token_result_free(auth_result);
+        return error;
+    }
+    *result = auth_result;
+    return KNISHIO_SUCCESS;
+}
+
+/* A sign-in from an AUTH wallet at a fresh random position. */
+static knishio_error_t knishio_sign_in_from_auth_wallet(
+    knishio_client_t* client,
+    const knishio_request_profile_auth_token_params_t* params,
+    knishio_request_profile_auth_token_result_t** result
+) {
+    char* position = NULL;
+    knishio_wallet_t* source = NULL;
+    knishio_proposal_verdict_t verdict = KNISHIO_PROPOSAL_UNSENT;
+    knishio_error_t error = knishio_generate_position(&position)
+        && knishio_wallet_create_with_mlkem_param(&source, params->secret, "AUTH", position,
+                                                  knishio_client_get_ots_version(client),
+                                                  knishio_client_mlkem_param(client))
+        ? KNISHIO_SUCCESS : KNISHIO_ERROR_CRYPTO;
+    if (error == KNISHIO_SUCCESS) {
+        error = knishio_sign_in_with(client, params, source, &verdict, result);
+        knishio_client_compact_position(source->bundle_hash, position);
+    }
+    knishio_wallet_free(source);
+    knishio_free(position);
+    return error;
+}
+
+knishio_error_t knishio_client_sign_in_unproven(knishio_client_t* client, const char* secret, bool encrypt) {
+    const knishio_request_profile_auth_token_params_t params = { .secret = secret, .encrypt = encrypt };
+    knishio_request_profile_auth_token_result_t* result = NULL;
+    knishio_error_t error = knishio_sign_in_from_auth_wallet(client, &params, &result);
+    if (error == KNISHIO_SUCCESS && !(result->success && result->token)) {
+        error = KNISHIO_ERROR_AUTHORIZATION_REJECTED;
+    }
+    knishio_request_profile_auth_token_result_free(result);
+    return error;
+}
+
 /* Request profile authentication token.
  * Builds + signs a real U-isotope authorization molecule (mirrors JS requestProfileAuthToken /
  * Molecule.initAuthorization) and submits it via ProposeMolecule (PUBLIC). On acceptance, extracts
@@ -511,11 +455,13 @@ static knishio_error_t knishio_bind_profile_auth(
  * Signer (WOTS+ mitigation §12.5): a returning identity signs from its ContinuID pointer — the USER
  * wallet at the position ContinuId(bundle, USER) returns — so validator 0.5.0+ marks the token
  * proven (atoms[0] at the pointer, registered there) and moves the pointer to the I-atom's fresh
- * position. With no pointer, a non-USER pointer or an address mismatch, it signs from a fresh AUTH
- * wallet at a random position: U-isotope skips the ContinuID chain check, so any unused position is
- * valid (JS `new Wallet({secret, token:'AUTH'})`), and a fixed one would be rejected for OTS reuse
- * on the second login. A rejected pointer-signed proposal falls back to that AUTH login ONCE, so a
- * login sends at most two authorization molecules (testnet: 3 auths/min/IP). */
+ * position. With no pointer (an explicit null: a first login) it signs from a fresh AUTH wallet at a
+ * random position: U-isotope skips the ContinuID chain check, so any unused position is valid (JS
+ * `new Wallet({secret, token:'AUTH'})`), and a fixed one would be rejected for OTS reuse on the
+ * second login. A failed or unusable pointer read ends the login with an error and signs nothing.
+ * A pointer-signed proposal the validator definitively rejects falls back to that AUTH login ONCE,
+ * so a login sends at most two authorization molecules (testnet: 3 auths/min/IP). A refused
+ * request, or an unknown outcome (KNISHIO_ERROR_OUTCOME_UNKNOWN), starts no second login. */
 knishio_error_t knishio_client_request_profile_auth_token(
     knishio_client_t* client,
     const knishio_request_profile_auth_token_params_t* params,
@@ -531,84 +477,34 @@ knishio_error_t knishio_client_request_profile_auth_token(
     /* get_source_wallet derives the wallet from the client's stored secret. */
     knishio_client_set_secret(client, params->secret);
 
-    knishio_wallet_t* source = NULL;     /* signing wallet: ContinuID pointer (USER) or fresh AUTH */
-    char* source_position = NULL;
-    knishio_graphql_response_t* response = NULL;
-    knishio_request_profile_auth_token_result_t* auth_result = NULL;
-
-    knishio_error_t error = knishio_resolve_continuid_signer(client, params->secret, &source);
+    knishio_wallet_t* pointer = NULL;  /* the USER wallet at the ContinuID head */
+    /* Public query (requires_auth=false, CipherHash-bypassed on a client that has never
+     * authenticated), sent with token USER: without the filter the validator falls back to the
+     * bundle's newest wallet of ANY token when the bundle has no ContinuID meta. */
+    knishio_error_t error = knishio_client_continuid_head(client, params->secret, "USER", &pointer);
     if (error != KNISHIO_SUCCESS) {
         return error;
     }
 
-    if (source) {
-        error = knishio_propose_profile_auth(client, source, params->encrypt, &response);
-        if (error != KNISHIO_SUCCESS) {
-            goto cleanup;
-        }
-        error = knishio_build_profile_auth_result(response, &auth_result);
-        if (error != KNISHIO_SUCCESS) {
-            goto cleanup;
-        }
-        if (auth_result->success && auth_result->token) {
-            knishio_log(KNISHIO_LOG_INFO, "Profile auth: token issued for the ContinuID pointer-signed login");
-            error = knishio_bind_profile_auth(client, params, source, response, auth_result);
+    if (pointer) {
+        knishio_proposal_verdict_t verdict = KNISHIO_PROPOSAL_UNSENT;
+        knishio_request_profile_auth_token_result_t* auth_result = NULL;
+        error = knishio_sign_in_with(client, params, pointer, &verdict, &auth_result);
+        knishio_wallet_free(pointer);
+        if (error != KNISHIO_SUCCESS || verdict != KNISHIO_PROPOSAL_REJECTED) {
             if (error == KNISHIO_SUCCESS) {
                 *result = auth_result;
-                auth_result = NULL;
             }
-            goto cleanup;
+            return error;
         }
-
-        char* reason = knishio_extract_propose_reason(response);
         knishio_log(KNISHIO_LOG_WARN,
                     "Profile auth: ContinuID pointer-signed login rejected (%s); retrying once from a fresh AUTH wallet",
-                    reason ? reason : "no reason given");
-        if (reason) knishio_free(reason);
+                    auth_result->error_message ? auth_result->error_message : "no reason given");
         knishio_request_profile_auth_token_result_free(auth_result);
-        auth_result = NULL;
-        knishio_graphql_response_free(response);
-        response = NULL;
-        knishio_wallet_free(source);
-        source = NULL;
     }
 
-    /* AUTH signer at a FRESH random position (first login, or the one fallback). */
-    if (!knishio_generate_position(&source_position)) {
-        error = KNISHIO_ERROR_CRYPTO;
-        goto cleanup;
-    }
-    error = knishio_wallet_create_with_mlkem_param(&source, params->secret, "AUTH", source_position,
-                                                   knishio_client_get_ots_version(client),
-                                                   knishio_client_mlkem_param(client))
-        ? KNISHIO_SUCCESS : KNISHIO_ERROR_CRYPTO;
-    if (error != KNISHIO_SUCCESS) {
-        goto cleanup;
-    }
-    error = knishio_propose_profile_auth(client, source, params->encrypt, &response);
-    if (error != KNISHIO_SUCCESS) {
-        goto cleanup;
-    }
-    error = knishio_build_profile_auth_result(response, &auth_result);
-    if (error != KNISHIO_SUCCESS) {
-        goto cleanup;
-    }
-    if (auth_result->success) {
-        knishio_log(KNISHIO_LOG_INFO, "Profile auth: token issued for the AUTH-wallet login");
-        error = knishio_bind_profile_auth(client, params, source, response, auth_result);
-        if (error != KNISHIO_SUCCESS) {
-            goto cleanup;
-        }
-    }
-    *result = auth_result;
-    auth_result = NULL;
-
-cleanup:
-    if (response) knishio_graphql_response_free(response);
-    if (source) knishio_wallet_free(source);
-    if (source_position) knishio_free(source_position);
-    if (auth_result) knishio_request_profile_auth_token_result_free(auth_result);
-    return error;
+    /* First login, or the one fallback. */
+    return knishio_sign_in_from_auth_wallet(client, params, result);
 }
 
 /* Declare active session */

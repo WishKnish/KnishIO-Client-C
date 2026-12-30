@@ -209,7 +209,7 @@ knishio_error_t knishio_client_claim_shadow_wallet(
     if (error != KNISHIO_SUCCESS) {
         goto cleanup;
     }
-    error = knishio_molecule_sign(molecule, source->bundle_hash, false, true);
+    error = knishio_client_sign_molecule(client, molecule, source->bundle_hash);
     if (error != KNISHIO_SUCCESS) {
         goto cleanup;
     }
@@ -329,10 +329,10 @@ knishio_error_t knishio_client_claim_shadow_wallets(
         return KNISHIO_ERROR_MEMORY;
     }
     
-    /* Process shadow wallets if found */
+    /* Process shadow wallets if found. An error ends the batch: the next claim would have to read
+     * and sign from the same ContinuID head. The claims made before it are still reported. */
     if (shadow_wallet_count > 0) {
-        claim_result->result_count = shadow_wallet_count;
-        claim_result->results = malloc(sizeof(knishio_claim_shadow_wallet_result_t*) * shadow_wallet_count);
+        claim_result->results = calloc(shadow_wallet_count, sizeof(knishio_claim_shadow_wallet_result_t*));
         if (!claim_result->results) {
             free(shadow_wallets);
             free(claim_result);
@@ -341,15 +341,18 @@ knishio_error_t knishio_client_claim_shadow_wallets(
         }
         
         bool all_successful = true;
-        for (size_t i = 0; i < shadow_wallet_count; i++) {
+        for (size_t i = 0; error == KNISHIO_SUCCESS && i < shadow_wallet_count; i++) {
             knishio_claim_shadow_wallet_params_t claim_params = {
                 .token = params->token,
                 .batch_id = shadow_wallets[i]->batch_id
             };
     
             error = knishio_client_claim_shadow_wallet(client, &claim_params, &claim_result->results[i]);
-            if (error != KNISHIO_SUCCESS || !claim_result->results[i]->success) {
+            if (error != KNISHIO_SUCCESS) {
                 all_successful = false;
+            } else {
+                claim_result->result_count++;
+                all_successful = all_successful && claim_result->results[i]->success;
             }
         }
         
@@ -367,7 +370,7 @@ knishio_error_t knishio_client_claim_shadow_wallets(
     
     knishio_wallet_list_result_free(wallet_list);
     *result = claim_result;
-    return KNISHIO_SUCCESS;
+    return error;
 }
 
 /* Free identifier creation result */

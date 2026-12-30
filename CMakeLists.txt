@@ -164,6 +164,7 @@ set(KNISHIO_SOURCES
     src/knishio.c
     src/client.c
     src/client_ops.c
+    src/proposal.c
     src/wallet.c
     src/molecule.c
     src/atom.c
@@ -798,6 +799,43 @@ if(KNISHIO_BUILD_TESTS)
     target_compile_definitions(profile_auth_continuid PRIVATE _GNU_SOURCE)
     add_test(NAME ProfileAuthContinuId COMMAND profile_auth_continuid)
     set_tests_properties(ProfileAuthContinuId PROPERTIES LABELS "auth;continuid" TIMEOUT 120)
+
+    # No signature and no proposal after a failed ContinuID read, for every operation that reads the
+    # head and for the profile login. The operation sources are compiled into the test with
+    # knishio_molecule_sign renamed, so the test counts every signature they ask for.
+    add_executable(continuid_head_reads tests/continuid_head_reads.c
+        src/client_ops.c
+        src/proposal.c
+        src/operations/auth.c
+        src/operations/identity.c
+        src/operations/policy.c
+        src/operations/token.c
+        src/operations/transfer.c
+        src/operations/wallet.c
+    )
+    target_link_libraries(continuid_head_reads PRIVATE
+        knishio-client-static
+        m
+        ${CMAKE_THREAD_LIBS_INIT}
+    )
+    target_include_directories(continuid_head_reads PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_definitions(continuid_head_reads PRIVATE _GNU_SOURCE knishio_molecule_sign=counted_molecule_sign)
+    add_test(NAME ContinuIdHeadReads COMMAND continuid_head_reads)
+    set_tests_properties(ContinuIdHeadReads PROPERTIES LABELS "continuid;client;loopback" TIMEOUT 180)
+
+    # A signed molecule is sent once; a lost reply is KNISHIO_ERROR_OUTCOME_UNKNOWN with the hash and
+    # a recovery handle. Runs against a loopback validator that stores proposals and drops replies.
+    # The client's one signing function is compiled in, so the test sees every signature it makes.
+    add_executable(proposal_outcome tests/proposal_outcome.c src/proposal.c)
+    target_link_libraries(proposal_outcome PRIVATE
+        knishio-client-static
+        m
+        ${CMAKE_THREAD_LIBS_INIT}
+    )
+    target_include_directories(proposal_outcome PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_definitions(proposal_outcome PRIVATE _GNU_SOURCE knishio_molecule_sign=recorded_molecule_sign)
+    add_test(NAME ProposalOutcome COMMAND proposal_outcome)
+    set_tests_properties(ProposalOutcome PROPERTIES LABELS "client;recovery;loopback" TIMEOUT 600)
 
     # Phase B client operations (validator 0.6.x): replenish sends C(action add)+I, fuse sends
     # V V F V, claim without a batch id claims the first shadow wallet, withdraw spends the buffer

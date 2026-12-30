@@ -69,9 +69,10 @@ typedef struct {
  * @brief Result of ContinuId query
  */
 typedef struct {
-    bool success;                   /**< Query success flag */
+    bool success;                   /**< False when the read failed (see error_message) */
     char* bundle_hash;              /**< Bundle hash */
-    knishio_wallet_t* wallet;       /**< Primary wallet */
+    knishio_wallet_t* wallet;       /**< USER wallet at the pointer; with success true, NULL means the
+                                         validator reports none (the bundle has not written yet) */
     char* error_message;            /**< Error message if failed */
 } knishio_continuId_result_t;
 

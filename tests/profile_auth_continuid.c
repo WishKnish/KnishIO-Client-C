@@ -8,7 +8,8 @@
  * cells. knishio_client_request_profile_auth_token() must therefore:
  *   - query ContinuId(bundle, token USER) first, on a client that holds no auth token yet;
  *   - sign from the USER wallet at the returned position when the validator's address matches;
- *   - keep the fresh AUTH wallet for a first login (no pointer), a non-USER pointer or a mismatch;
+ *   - keep the fresh AUTH wallet for a first login (the validator answers with an explicit null);
+ *   - stop with an error, proposing nothing, for a non-USER pointer or one the secret does not own;
  *   - fall back to that AUTH login ONCE when the pointer-signed proposal is rejected, so one login
  *     sends at most two authorization molecules (testnet allows 3 auths/min/IP).
  *
@@ -46,11 +47,13 @@
 #include "knishio/molecule.h"
 #include "knishio/operations/auth.h"
 #include "knishio/operations/token.h"
-#include "knishio/crypto/aes_gcm.h"
 #include "knishio/crypto/cipher_hash.h"
-#include "knishio/crypto/mlkem.h"
 #include "knishio/utils/encoding.h"
+#include "knishio/operations/recovery.h"
 #include "knishio/wallet.h"
+
+#include "cipher_reply.h"
+#include "echo_hash.h"
 
 static int g_failures = 0;
 
@@ -190,8 +193,9 @@ static void *serve(void *arg) {
             } else if (strstr(body, "QueryContinuId")) {
                 reply = s->continuid_reply;
             } else if (strstr(body, "ProposeMolecule")) {
-                reply = (s->propose_count < s->propose_reply_count)
-                    ? s->propose_replies[s->propose_count] : REJECTED_REPLY;
+                owned_reply = echo_molecular_hash((s->propose_count < s->propose_reply_count)
+                    ? s->propose_replies[s->propose_count] : REJECTED_REPLY, body);
+                reply = owned_reply;
                 s->propose_count++;
             }
             if (s->request_count < MAX_REQUESTS) {
@@ -264,8 +268,13 @@ static void server_stop(stub_server_t *s) {
 /* Fixtures                                                                                    */
 /* ------------------------------------------------------------------------------------------ */
 
-static const char *const POINTER_POSITION =
-    "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+static char POINTER_POSITION[65] = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+
+/* A position nothing was signed at yet: the process remembers every one it used. */
+static void next_pointer(void) {
+    static unsigned int count = 0;
+    snprintf(POINTER_POSITION, sizeof POINTER_POSITION, "a1%062x", ++count);
+}
 
 static const char *const ACCEPTED_REPLY =
     "{\"data\":{\"ProposeMolecule\":{\"molecularHash\":\"h\",\"status\":\"accepted\","
@@ -360,6 +369,7 @@ static const char *atom0_token(const stub_server_t *s, size_t i, char *out, size
 
 static void case_pointer_signed(const char *bundle) {
     printf("pointer returned: the login is signed from the USER wallet at the pointer\n");
+    next_pointer();
     knishio_wallet_t *w = NULL;
     knishio_wallet_create_simple(&w, g_secret, "USER", POINTER_POSITION);
     char *cid = continuid_reply("USER", POINTER_POSITION, w->address, bundle);
@@ -457,10 +467,35 @@ static void case_auth_path(const char *label, const char *cid_reply) {
     server_stop(&s);
 }
 
+/* A pointer that is not this identity's USER wallet: an error, and nothing is proposed. */
+static void case_unusable_pointer(const char *label, const char *cid_reply, knishio_error_t expected) {
+    printf("%s: the login stops\n", label);
+    stub_server_t s;
+    if (!server_start(&s)) { check(false, "stub server starts", NULL); return; }
+    s.continuid_reply = cid_reply;
+    s.propose_replies[0] = ACCEPTED_REPLY;
+    s.propose_reply_count = 1;
+
+    knishio_client_t *client = make_client(&s);
+    knishio_request_profile_auth_token_params_t params = { .secret = g_secret, .encrypt = false };
+    knishio_request_profile_auth_token_result_t *result = NULL;
+    knishio_error_t err = knishio_client_request_profile_auth_token(client, &params, &result);
+
+    char detail[128];
+    snprintf(detail, sizeof(detail), "err=%d proposals=%zu", (int)err, s.propose_count);
+    check(err == expected && result == NULL && s.propose_count == 0,
+          "the login returns the error and proposes nothing", detail);
+
+    if (result) knishio_request_profile_auth_token_result_free(result);
+    knishio_client_destroy(client);
+    server_stop(&s);
+}
+
 /* A client with the encrypted transport switched on but no keys yet must still send the ContinuID
  * query in plaintext: it is part of the auth bootstrap, like the U-isotope proposal. */
 static void case_encryption_enabled_client(const char *bundle) {
     printf("encryption enabled before login: the ContinuID query stays plaintext\n");
+    next_pointer();
     knishio_wallet_t *w = NULL;
     knishio_wallet_create_simple(&w, g_secret, "USER", POINTER_POSITION);
     char *cid = continuid_reply("USER", POINTER_POSITION, w->address, bundle);
@@ -495,6 +530,7 @@ static void case_encryption_enabled_client(const char *bundle) {
 
 static void case_pointer_rejected(const char *bundle, bool fallback_accepted) {
     printf("pointer-signed login rejected, fallback %s\n", fallback_accepted ? "accepted" : "rejected");
+    next_pointer();
     knishio_wallet_t *w = NULL;
     knishio_wallet_create_simple(&w, g_secret, "USER", POINTER_POSITION);
     char *cid = continuid_reply("USER", POINTER_POSITION, w->address, bundle);
@@ -644,39 +680,6 @@ typedef struct {
     char *envelope;        /* the data.CipherHash.hash the stub sent */
 } cipher_script_t;
 
-/* The validator's CipherHash reply map: the reply OBJECT's bytes encrypted as-is and keyed by
- * hashShare(recipient pubkey). knishio_cipher_hash_encrypt() encrypts a request body as a JSON
- * string literal instead, which the client would decrypt to a quoted string. */
-static char *encrypt_reply(const char *inner, const char *pubkey_b64) {
-    unsigned char *pub = NULL;
-    size_t pub_len = 0;
-    uint8_t *sealed = NULL;
-    size_t sealed_len = 0;
-    char *ct_b64 = NULL, *msg_b64 = NULL, *share = NULL, *out = NULL;
-    knishio_mlkem_ciphertext_t kem_ct;
-    knishio_mlkem_shared_secret_t shared;
-    if (knishio_base64_decode(pubkey_b64, &pub, &pub_len)
-        && knishio_mlkem_encapsulate(pub, pub_len, &kem_ct, &shared) == KNISHIO_SUCCESS
-        && knishio_aes_gcm_encrypt((const uint8_t *)inner, strlen(inner), shared.shared_secret,
-                                   &sealed, &sealed_len) == KNISHIO_SUCCESS
-        && knishio_base64_encode(kem_ct.ciphertext, kem_ct.ciphertext_len, &ct_b64)
-        && knishio_base64_encode(sealed, sealed_len, &msg_b64)
-        && knishio_cipher_hash_share(pubkey_b64, &share) == KNISHIO_SUCCESS) {
-        cJSON *map = cJSON_CreateObject();
-        cJSON *entry = cJSON_AddObjectToObject(map, share);
-        cJSON_AddStringToObject(entry, "cipherText", ct_b64);
-        cJSON_AddStringToObject(entry, "encryptedMessage", msg_b64);
-        out = cJSON_PrintUnformatted(map);
-        cJSON_Delete(map);
-    }
-    free(pub);
-    free(sealed);
-    free(ct_b64);
-    free(msg_b64);
-    free(share);
-    return out;
-}
-
 /* Opens the CipherHash request like the validator (the envelope holds the request body as a JSON
  * string literal), records the proposed molecule's hash, and answers per the script. */
 static char *scripted_cipher_reply(const char *body, void *ctx) {
@@ -761,6 +764,7 @@ static char *accepted_reply_with_key(const char *validator_pubkey) {
 static void case_encrypted_session_mutation(const char *bundle, cipher_reply_kind_t kind,
                                             const char *label) {
     printf("encrypted session: createToken, %s\n", label);
+    next_pointer();
     knishio_wallet_t *w = NULL;
     knishio_wallet_create_simple(&w, g_secret, "USER", POINTER_POSITION);
     char *validator_secret = NULL;
@@ -784,6 +788,17 @@ static void case_encrypted_session_mutation(const char *bundle, cipher_reply_kin
     knishio_request_profile_auth_token_result_t *login = NULL;
     knishio_error_t err = knishio_client_request_profile_auth_token(client, &params, &login);
     check(err == KNISHIO_SUCCESS && login && login->success, "the encrypted login is accepted", NULL);
+
+    /* An accepted sign-in moves the head, and the next write signs there. */
+    next_pointer();
+    const char *const NEXT_POSITION = POINTER_POSITION;
+    knishio_wallet_t *next = NULL;
+    knishio_wallet_create_simple(&next, g_secret, "USER", NEXT_POSITION);
+    char *next_cid = continuid_reply("USER", NEXT_POSITION, next->address, bundle);
+    knishio_wallet_free(next);
+    pthread_mutex_lock(&s.lock);
+    s.continuid_reply = next_cid;
+    pthread_mutex_unlock(&s.lock);
 
     knishio_create_token_params_t token_params = {
         .token = "ENCTOKEN", .name = "Encrypted session token", .amount = 1000,
@@ -818,21 +833,25 @@ static void case_encrypted_session_mutation(const char *bundle, cipher_reply_kin
               "createToken succeeds with the proposed molecule's hash from the decrypted reply", detail);
         break;
     case REPLY_GRAPHQL_ERROR:
-        check(err == KNISHIO_SUCCESS && created && !created->success && created->error_message
-                  && strstr(created->error_message, "\"message\":\"x\""),
-              "createToken fails with the decrypted reply's GraphQL error", detail);
+    case REPLY_UNDECRYPTABLE: {
+        /* Neither reply settles the write the validator received: unknown, naming the molecule. */
+        knishio_recovery_handle_t *lost = knishio_last_unknown_outcome();
+        const char *hash = knishio_recovery_handle_get_molecular_hash(lost);
+        const char *why = knishio_last_unknown_outcome_reason();
+        check(err == KNISHIO_ERROR_OUTCOME_UNKNOWN && !created && hash && script.molecular_hash
+                  && strcmp(hash, script.molecular_hash) == 0
+                  && why && strstr(why, kind == REPLY_GRAPHQL_ERROR ? "\"message\":\"x\"" : "could not be decrypted"),
+              "createToken reports an unknown outcome with the molecule's hash and the cause", why);
+        knishio_recovery_handle_free(lost);
         break;
-    case REPLY_UNDECRYPTABLE:
-        check(err == KNISHIO_SUCCESS && created && !created->success && created->error_message
-                  && strstr(created->error_message, "CipherHash response could not be decrypted"),
-              "an undecryptable reply fails closed", detail);
-        break;
+    }
     }
 
     knishio_create_token_result_free(created);
     knishio_request_profile_auth_token_result_free(login);
     knishio_client_destroy(client);
     server_stop(&s);
+    cJSON_free(next_cid);
     free(script.molecular_hash);
     free(script.inner);
     free(script.envelope);
@@ -892,22 +911,22 @@ static void cases_pinned_login(const char *bundle) {
     memcpy(key + ((size_t)522 * 4), "AQE=", 5);
     char *keyed = accepted_reply_with_key(key);
 
-    knishio_wallet_t *w = NULL;
-    knishio_wallet_create_simple(&w, g_secret, "USER", POINTER_POSITION);
-    char *pointer = continuid_reply("USER", POINTER_POSITION, w->address, bundle);
-
     case_pinned_login("AUTH login, matching key", GENESIS_REPLY, keyed, PIN_FINGERPRINT, KNISHIO_SUCCESS);
     case_pinned_login("AUTH login, mismatched key", GENESIS_REPLY, keyed, PIN_WRONG_FINGERPRINT,
                       KNISHIO_ERROR_AUTHORIZATION_REJECTED);
     case_pinned_login("AUTH login, no key in the reply", GENESIS_REPLY, ACCEPTED_REPLY, PIN_FINGERPRINT,
                       KNISHIO_ERROR_AUTHORIZATION_REJECTED);
-    case_pinned_login("pointer-signed login, mismatched key", pointer, keyed, PIN_WRONG_FINGERPRINT,
-                      KNISHIO_ERROR_AUTHORIZATION_REJECTED);
-    case_pinned_login("pointer-signed login, matching key", pointer, keyed, PIN_FINGERPRINT,
-                      KNISHIO_SUCCESS);
-
-    cJSON_free(pointer);
-    knishio_wallet_free(w);
+    for (int matching = 0; matching < 2; matching++) {
+        next_pointer();
+        knishio_wallet_t *w = NULL;
+        knishio_wallet_create_simple(&w, g_secret, "USER", POINTER_POSITION);
+        char *pointer = continuid_reply("USER", POINTER_POSITION, w->address, bundle);
+        case_pinned_login(matching ? "pointer-signed login, matching key" : "pointer-signed login, mismatched key", pointer,
+                          keyed, matching ? PIN_FINGERPRINT : PIN_WRONG_FINGERPRINT,
+                          matching ? KNISHIO_SUCCESS : KNISHIO_ERROR_AUTHORIZATION_REJECTED);
+        cJSON_free(pointer);
+        knishio_wallet_free(w);
+    }
     free(keyed);
 }
 
@@ -931,14 +950,15 @@ int main(void) {
     knishio_wallet_t *w = NULL;
     knishio_wallet_create_simple(&w, g_secret, "AUTH", POINTER_POSITION);
     char *non_user = continuid_reply("AUTH", POINTER_POSITION, w->address, bundle);
-    case_auth_path("ContinuID wallet is not USER", non_user);
+    case_unusable_pointer("ContinuID wallet is not USER", non_user, KNISHIO_ERROR_INVALID_RESPONSE);
     cJSON_free(non_user);
     knishio_wallet_free(w);
 
     char *mismatch = continuid_reply(
         "USER", POINTER_POSITION,
         "0000000000000000000000000000000000000000000000000000000000000000", bundle);
-    case_auth_path("ContinuID address differs from the secret's wallet", mismatch);
+    case_unusable_pointer("ContinuID address differs from the secret's wallet", mismatch,
+                          KNISHIO_ERROR_WALLET_MISMATCH);
     cJSON_free(mismatch);
 
     case_pointer_rejected(bundle, true);

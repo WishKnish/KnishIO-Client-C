@@ -41,6 +41,8 @@ typedef enum {
     KNISHIO_ERROR_TIMEOUT = -202,
     KNISHIO_ERROR_HTTP_INIT = -203,
     KNISHIO_ERROR_HTTP_REQUEST = -204,
+    KNISHIO_ERROR_OUTCOME_UNKNOWN = -205,   /**< A signed molecule was sent and may have been accepted:
+                                                 see knishio/operations/recovery.h */
     
     /* Cryptographic errors */
     KNISHIO_ERROR_CRYPTO = -300,

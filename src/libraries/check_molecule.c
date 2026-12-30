@@ -46,6 +46,7 @@
 #include "knishio/utils/encoding.h"
 #include "knishio/error.h"
 #include "../kcore_bridge.h"
+#include "../proposal_internal.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -132,18 +133,11 @@ static bool same_string(const char* a, const char* b) {
     return strcmp(a, b) == 0;
 }
 
-/**
- * @brief Complete molecule verification (matches JavaScript CheckMolecule.verify exactly)
- *
- * Each check returns its OWN error code rather than a blanket KNISHIO_ERROR_INVALID_STATE.
- * This is not cosmetic: a caller — or a negative test — that only sees "rejected" cannot
- * tell which check fired, so a test written to prove conservation works keeps passing when
- * an unrelated check starts rejecting for an unrelated reason. The codes are the ones
- * already declared in knishio/error/context.h.
- */
-knishio_error_t knishio_molecule_check(
+/* All rules in the order of JavaScript CheckMolecule.verify; without the signature's for !is_signed. */
+static knishio_error_t check_rules(
     const knishio_molecule_t* molecule,
-    const knishio_wallet_t* sender_wallet
+    const knishio_wallet_t* sender_wallet,
+    bool is_signed
 ) {
     if (!molecule) {
         return KNISHIO_ERROR_INVALID_ARGS;
@@ -174,11 +168,10 @@ knishio_error_t knishio_molecule_check(
     knishio_molecule_t view = *molecule;
     view.atoms = sorted;
 
-    /* Order matches JavaScript CheckMolecule.verify. */
     knishio_error_t err = KNISHIO_SUCCESS;
     if (!check_molecular_hash(&view)) {
         err = KNISHIO_ERROR_MOLECULAR_HASH_MISMATCH;
-    } else if ((err = check_ots(&view)) != KNISHIO_SUCCESS) {
+    } else if (is_signed && (err = check_ots(&view)) != KNISHIO_SUCCESS) {
         /* check_ots's own code */
     } else if (!check_batch_id(&view)) {
         err = KNISHIO_ERROR_BATCH_ID;
@@ -204,6 +197,26 @@ knishio_error_t knishio_molecule_check(
 
     free(sorted);
     return err;
+}
+
+/**
+ * @brief Complete molecule verification (matches JavaScript CheckMolecule.verify exactly)
+ *
+ * Each check returns its OWN error code rather than a blanket KNISHIO_ERROR_INVALID_STATE.
+ * This is not cosmetic: a caller — or a negative test — that only sees "rejected" cannot
+ * tell which check fired, so a test written to prove conservation works keeps passing when
+ * an unrelated check starts rejecting for an unrelated reason. The codes are the ones
+ * already declared in knishio/error/context.h.
+ */
+knishio_error_t knishio_molecule_check(
+    const knishio_molecule_t* molecule,
+    const knishio_wallet_t* sender_wallet
+) {
+    return check_rules(molecule, sender_wallet, true);
+}
+
+knishio_error_t knishio_molecule_check_unsigned(const knishio_molecule_t* molecule) {
+    return check_rules(molecule, NULL, false);
 }
 
 

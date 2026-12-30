@@ -46,6 +46,8 @@
 #include "knishio/utils/encoding.h"
 #include "knishio/utils/memory.h"
 
+#include "echo_hash.h"
+
 #define MAX_BODIES 256
 #define GUEST_EXPIRES_AT 4102444800LL
 
@@ -140,7 +142,9 @@ static char* answer_for(const char* body) {
     }
     char* text = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
-    return text;
+    char* echoed = echo_molecular_hash(text, body);
+    cJSON_free(text);
+    return echoed;
 }
 
 static void* serve(void* arg) {

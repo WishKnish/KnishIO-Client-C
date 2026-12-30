@@ -30,6 +30,8 @@ static const struct {
     {KNISHIO_ERROR_NETWORK, "Network error"},
     {KNISHIO_ERROR_INVALID_RESPONSE, "Invalid response"},
     {KNISHIO_ERROR_TIMEOUT, "Operation timeout"},
+    {KNISHIO_ERROR_HTTP_REQUEST, "HTTP request failed"},
+    {KNISHIO_ERROR_OUTCOME_UNKNOWN, "Outcome unknown: the molecule was sent and may have been accepted"},
     
     /* Cryptographic errors */
     {KNISHIO_ERROR_CRYPTO, "Cryptographic error"},

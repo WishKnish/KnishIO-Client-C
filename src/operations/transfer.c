@@ -211,7 +211,7 @@ knishio_error_t knishio_client_transfer_tokens(
     if (error != KNISHIO_SUCCESS) {
         goto cleanup;
     }
-    error = knishio_molecule_sign(molecule, user->bundle_hash, false, true);
+    error = knishio_client_sign_molecule(client, molecule, user->bundle_hash);
     if (error != KNISHIO_SUCCESS) {
         goto cleanup;
     }
@@ -444,7 +444,7 @@ knishio_error_t knishio_client_transfer_tokens_multi(
     if (error != KNISHIO_SUCCESS) {
         goto cleanup;
     }
-    error = knishio_molecule_sign(molecule, user->bundle_hash, false, true);
+    error = knishio_client_sign_molecule(client, molecule, user->bundle_hash);
     if (error != KNISHIO_SUCCESS) {
         goto cleanup;
     }
@@ -842,7 +842,7 @@ knishio_error_t knishio_client_burn_tokens(
     if (error != KNISHIO_SUCCESS) {
         goto cleanup;
     }
-    error = knishio_molecule_sign(molecule, user->bundle_hash, false, true);
+    error = knishio_client_sign_molecule(client, molecule, user->bundle_hash);
     if (error != KNISHIO_SUCCESS) {
         goto cleanup;
     }
@@ -963,7 +963,7 @@ static knishio_error_t sign_and_propose(
     if (error != KNISHIO_SUCCESS) {
         goto cleanup;
     }
-    error = knishio_molecule_sign(molecule, signing_bundle, false, true);
+    error = knishio_client_sign_molecule(client, molecule, signing_bundle);
     if (error != KNISHIO_SUCCESS) {
         goto cleanup;
     }

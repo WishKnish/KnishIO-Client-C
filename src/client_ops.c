@@ -16,6 +16,7 @@
 #include "knishio/crypto/shake256.h"
 #include "client_internal.h"
 #include "knishio/utils/memory.h"
+#include "knishio/utils/logging.h"
 #include "knishio/storage/provider.h"
 #include "knishio/error/context.h"
 #include "operations/operations_internal.h"
@@ -389,14 +390,25 @@ knishio_error_t knishio_client_retrieve_secret(
     return KNISHIO_SUCCESS;
 }
 
+/* A wallet for `token` at a fresh random position, at the client's OTS version. */
+static knishio_error_t create_fresh_wallet(const knishio_client_t* client, const char* secret, const char* token,
+                                           knishio_wallet_t** wallet) {
+    char* position = NULL;
+    const bool created = knishio_generate_position(&position)
+        && knishio_wallet_create_with_mlkem_param(wallet, secret, token, position,
+                                                  knishio_client_get_ots_version(client),
+                                                  knishio_client_mlkem_param(client));
+    knishio_free(position);
+    return created ? KNISHIO_SUCCESS : KNISHIO_ERROR_CRYPTO;
+}
+
 /* Get source wallet for operations — derives a REAL wallet from the client's active
  * secret (resolved from in-memory cleartext or unwrapped JIT from secret_storage). The returned
  * wallet carries secret/position/address/bundle, so callers can build recipient/remainder wallets
  * from wallet->secret and sign molecules.
  *
- * NOTE (cycle 39, slice 1): the source position is the canonical KNISHIO_FIXED_POSITION
- * placeholder. The live ContinuID-position query (so the source wallet binds to the bundle's
- * current on-ledger position) is the next slice. */
+ * No ledger is read: the position is fresh and random, so signing with the wallet never repeats a
+ * one-time key. knishio_client_get_source_wallet_continuid gives the wallet writes are signed with. */
 knishio_error_t knishio_client_get_source_wallet(
     knishio_client_t* client,
     const char* token,
@@ -415,24 +427,48 @@ knishio_error_t knishio_client_get_source_wallet(
     }
 
     /* No ledger wallet to inherit from: a new key at the client's OTS version. */
-    knishio_error_t result = knishio_wallet_create_with_mlkem_param(
-        wallet,
-        secret,
-        token ? token : "USER",
-        KNISHIO_FIXED_POSITION,
-        knishio_client_get_ots_version(client),
-        knishio_client_mlkem_param(client)) ? KNISHIO_SUCCESS : KNISHIO_ERROR_CRYPTO;
+    knishio_error_t result = create_fresh_wallet(client, secret, token ? token : "USER", wallet);
 
     client_release_secret(secret, secret_len, owned);
     return result;
 }
 
+knishio_error_t knishio_client_continuid_head(
+    knishio_client_t* client,
+    const char* secret,
+    const char* token,
+    knishio_wallet_t** head
+) {
+    if (!client || !secret || !token || !head) {
+        return KNISHIO_ERROR_INVALID_ARGS;
+    }
+    *head = NULL;
+
+    char* bundle = NULL;
+    if (!knishio_generate_bundle_hash(secret, NULL, NULL, &bundle)) {
+        return KNISHIO_ERROR_CRYPTO;
+    }
+    knishio_continuId_result_t* cid = NULL;
+    knishio_error_t error = knishio_client_query_continuId(client, bundle, &cid);
+    if (error == KNISHIO_SUCCESS && !cid->success) {
+        knishio_log(KNISHIO_LOG_WARN, "ContinuID query failed, nothing is signed: %s", cid->error_message);
+        error = KNISHIO_ERROR_INVALID_RESPONSE;
+    }
+    if (error == KNISHIO_SUCCESS && cid->wallet) {
+        error = knishio_client_own_wallet_at(client, secret, token, cid->wallet->position,
+                                             cid->wallet->address, head);
+    }
+    knishio_continuId_result_free(cid);
+    knishio_free(bundle);
+    return error;
+}
+
 /* Resolve the SIGNING source wallet at the bundle's live on-ledger ContinuID position (slice 2c,
- * mirrors JS getSourceWallet). Queries ContinuId(bundle, "USER"); if a 64-char position is
- * returned, the wallet is built there, at the OTS version its ledger address was derived at, so it
- * binds to the bundle's current chain head and passes the validator's ContinuID chain validation;
- * otherwise (genesis / no ContinuID yet) it falls back to KNISHIO_FIXED_POSITION at the client's
- * OTS version. */
+ * mirrors JS getSourceWallet), at the OTS version its ledger address was derived at, so it binds to
+ * the bundle's current chain head and passes the validator's ContinuID chain validation. A bundle
+ * the validator reports no ContinuID for (an explicit null) starts at a fresh random position at
+ * the client's OTS version. A failed read is an error: signing after one could use a one-time
+ * position twice. */
 knishio_error_t knishio_client_get_source_wallet_continuid(
     knishio_client_t* client,
     const char* token,
@@ -441,6 +477,7 @@ knishio_error_t knishio_client_get_source_wallet_continuid(
     if (!client || !wallet) {
         return KNISHIO_ERROR_INVALID_ARGS;
     }
+    *wallet = NULL;
 
     char* secret = NULL;
     size_t secret_len = 0;
@@ -451,32 +488,10 @@ knishio_error_t knishio_client_get_source_wallet_continuid(
     }
 
     const char* tok = token ? token : "USER";
-
-    /* Derive bundle hash from secret (temp wallet at fixed position). */
-    knishio_wallet_t* tmp = NULL;
-    knishio_error_t error = knishio_wallet_create_simple(
-        &tmp, secret, tok, KNISHIO_FIXED_POSITION);
-    if (error != KNISHIO_SUCCESS) {
-        client_release_secret(secret, secret_len, owned);
-        return error;
+    knishio_error_t error = knishio_client_continuid_head(client, secret, tok, wallet);
+    if (error == KNISHIO_SUCCESS && !*wallet) {
+        error = create_fresh_wallet(client, secret, tok, wallet);
     }
-
-    /* Query live ContinuID position for bundle */
-    knishio_continuId_result_t* cid = NULL;
-    if (knishio_client_query_continuId(client, tmp->bundle_hash, &cid) == KNISHIO_SUCCESS
-        && cid && cid->wallet && cid->wallet->position
-        && strlen(cid->wallet->position) == 64) {
-        error = knishio_client_own_wallet_at(client, secret, tok, cid->wallet->position,
-                                             cid->wallet->address, wallet);
-    } else {
-        error = knishio_wallet_create_with_mlkem_param(wallet, secret, tok, KNISHIO_FIXED_POSITION,
-                                                       knishio_client_get_ots_version(client),
-                                                       knishio_client_mlkem_param(client))
-            ? KNISHIO_SUCCESS : KNISHIO_ERROR_CRYPTO;
-    }
-
-    if (cid) knishio_continuId_result_free(cid);
-    knishio_wallet_free(tmp);
     client_release_secret(secret, secret_len, owned);
     return error;
 }
@@ -597,16 +612,10 @@ knishio_error_t knishio_client_propose_molecule(
     if (!client || !molecule || !molecular_hash) {
         return KNISHIO_ERROR_INVALID_ARGS;
     }
-    
-    /* Convert molecule to JSON */
-    char* molecule_json = NULL;
-    knishio_error_t error = knishio_molecule_to_json(molecule, &molecule_json);
-    if (error != KNISHIO_SUCCESS) {
-        return error;
-    }
-    
-    /* Build ProposeMolecule mutation (camelCase response fields — the validator's MoleculeResponse
-     * exposes molecularHash, not molecular_hash). */
+    *molecular_hash = NULL;
+
+    /* camelCase response fields — the validator's MoleculeResponse exposes molecularHash, not
+     * molecular_hash. */
     const char* mutation =
         "mutation ProposeMolecule($molecule: MoleculeInput!) {"
         "  ProposeMolecule(molecule: $molecule) {"
@@ -616,31 +625,11 @@ knishio_error_t knishio_client_propose_molecule(
         "    payload"
         "  }"
         "}";
-    
-    /* Build variables */
-    size_t var_len = strlen(molecule_json) + 32;
-    char* variables = knishio_malloc(var_len);
-    if (!variables) {
-        knishio_free(molecule_json);
-        return KNISHIO_ERROR_MEMORY;
-    }
-    snprintf(variables, var_len, "{\"molecule\":%s}", molecule_json);
-    knishio_free(molecule_json);
-    
-    /* Execute mutation */
-    knishio_graphql_response_t* response = NULL;
-    knishio_graphql_operation_t operation = {
-        .name = "ProposeMolecule",
-        .query = mutation,
-        .variables_json = variables,
-        .requires_auth = true,
-        .is_mutation = true
-    };
-    
+
     /* Submit through the client transport (auth token, TLS settings, CipherHash). */
-    error = knishio_client_execute_graphql(client, &operation, &response);
-    knishio_free(variables);
-    
+    knishio_graphql_response_t* response = NULL;
+    knishio_error_t error = knishio_client_propose_signed(client, molecule, "ProposeMolecule", mutation, true,
+                                                          NULL, &response);
     if (error != KNISHIO_SUCCESS) {
         return error;
     }
@@ -672,33 +661,10 @@ knishio_error_t knishio_client_submit_molecule(
     /* Contract 9.7: a molecule that fails the SDK's own check never leaves the client. */
     knishio_error_t error = knishio_molecule_check(molecule, NULL);
     if (error != KNISHIO_SUCCESS) {
-        return error;
+        const knishio_error_t reserved = knishio_client_reserve_signed(client, molecule);
+        return reserved == KNISHIO_ERROR_MEMORY ? reserved : error;
     }
-
-    char* molecule_json = NULL;
-    error = knishio_molecule_to_json(molecule, &molecule_json);
-    if (error != KNISHIO_SUCCESS) {
-        return error;
-    }
-    size_t var_len = strlen(molecule_json) + 32;
-    char* variables = knishio_malloc(var_len);
-    if (!variables) {
-        knishio_free(molecule_json);
-        return KNISHIO_ERROR_MEMORY;
-    }
-    snprintf(variables, var_len, "{\"molecule\":%s}", molecule_json);
-    knishio_free(molecule_json);
-
-    knishio_graphql_operation_t operation = {
-        .name = operation_name,
-        .query = mutation,
-        .variables_json = variables,
-        .requires_auth = true,
-        .is_mutation = true
-    };
-    error = knishio_client_execute_graphql(client, &operation, response);
-    knishio_free(variables);
-    return error;
+    return knishio_client_propose_signed(client, molecule, operation_name, mutation, true, NULL, response);
 }
 
 knishio_error_t knishio_client_continuid_molecule(
@@ -754,7 +720,7 @@ knishio_error_t knishio_client_sign_and_submit(
     }
     knishio_error_t error = knishio_molecule_generate_hash(molecule);
     if (error == KNISHIO_SUCCESS) {
-        error = knishio_molecule_sign(molecule, source->bundle_hash, false, true);
+        error = knishio_client_sign_molecule(client, molecule, source->bundle_hash);
     }
     if (error == KNISHIO_SUCCESS) {
         error = knishio_client_submit_molecule(client, molecule, operation_name, mutation, response);
@@ -885,7 +851,7 @@ knishio_error_t knishio_client_create_meta(
     error = knishio_molecule_init_meta(molecule, meta_type, meta_id ? meta_id : source->bundle_hash,
                                        keys, vals, meta_count);
     if (error == KNISHIO_SUCCESS) error = knishio_molecule_generate_hash(molecule);
-    if (error == KNISHIO_SUCCESS) error = knishio_molecule_sign(molecule, source->bundle_hash, false, true);
+    if (error == KNISHIO_SUCCESS) error = knishio_client_sign_molecule(client, molecule, source->bundle_hash);
     if (error == KNISHIO_SUCCESS) {
         error = knishio_client_submit_molecule(client, molecule, "CreateMeta",
             "mutation CreateMeta($molecule: MoleculeInput!) {"

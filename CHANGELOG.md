@@ -24,11 +24,72 @@ substantiate a detail, the entry says so instead of guessing.
   `knishio_client_set_cipher_context` returns `KNISHIO_ERROR_AUTHORIZATION_REJECTED` for a key that
   is absent, not canonical base64 or of another fingerprint, and stores no key. The config struct
   is unchanged.
+- `KNISHIO_ERROR_OUTCOME_UNKNOWN` (-205): a signed molecule was sent, and the reply does not say what
+  the validator decided (lost connection, timeout, HTTP 408 or 5xx, an unreadable reply, GraphQL
+  errors without a result, another molecule's hash, or "Molecule with this hash already exists"). It
+  may have been accepted, so do not send a replacement.
+- `knishio/operations/recovery.h`, to find out what became of such a molecule:
+  `knishio_last_unknown_outcome` returns its recovery handle on the calling thread, also after
+  `knishio_client_init_authenticated` failed, and `knishio_last_unknown_outcome_reason` the cause.
+  `knishio_recovery_handle_serialize` / `_deserialize` / `_free` store and restore a handle, and
+  `knishio_recovery_handle_get_molecular_hash` / `_get_uri` / `_get_cell_slug` read it.
+  `knishio_client_resolve_outcome` asks the validator for the status without signing in, and
+  `knishio_client_resubmit` sends the identical molecule once more; when the session is gone it
+  signs in for that one request from a fresh AUTH wallet. A handle holds a recovery secret: store
+  it like a credential. Resolving needs a validator that offers `RecoverMolecule`, or
+  `moleculeStatus` and a session; an older one leaves the outcome unknown.
+- `knishio_last_unexecuted_molecule`: the recovery handle of a molecule that was signed, but refused with
+  an HTTP status, rejected or not sent, to send the identical one with `knishio_client_resubmit`.
 
 ### Changed
 
+- **Every signed molecule, and every other mutation, is sent once.** libcurl used to send it again
+  when a reused connection closed without a reply. Queries are still repeated in that case.
+- Operations that lose the reply to a molecule return `KNISHIO_ERROR_OUTCOME_UNKNOWN`. Before, they
+  returned `KNISHIO_ERROR_NETWORK`, or `KNISHIO_SUCCESS` with a failed result, which looked like a
+  refusal. A refused connection is still `KNISHIO_ERROR_NETWORK`, and a rejection is reported as
+  before.
+- A molecule or sign-in the validator refuses with an HTTP status before executing it returns an
+  error: `KNISHIO_ERROR_UNAUTHENTICATED` for 401 and 403, `KNISHIO_ERROR_HTTP_REQUEST` for 400, 404,
+  413 and 429, with the status in the error handler's message. Before, operations returned
+  `KNISHIO_SUCCESS` with `success` false, as for a rejection by the ledger.
+- `knishio_client_get_source_wallet` returns a wallet at a fresh random position (before, always at
+  the same constant one, where two signatures would have used one one-time key twice).
+- **A client signs one molecule per signing position while the process runs.** The process remembers
+  every position its clients signed at, together for all clients and threads, whether the molecule was
+  lost, refused with an HTTP status, rejected, accepted or not sent. A second molecule at the same
+  position is not signed: the call returns `KNISHIO_ERROR_OUTCOME_UNKNOWN`, and
+  `knishio_last_unknown_outcome_reason` names the earlier molecule and what became of it. Writing
+  continues when the validator reports a new position, as it does after an acceptance or an ordinary
+  rejection. After an HTTP refusal, such as 401 for an expired session or 429, or a refused connection,
+  send that molecule with `knishio_client_resubmit` first. An operation that fails before it signs uses
+  up nothing; invalid input, such as a malformed policy or rule, is now refused before the signature.
+  Not covered: other processes, a restart (store the handle), and molecules signed with
+  `knishio_molecule_sign` until they are submitted. `knishio_graphql_propose_molecule` follows the same
+  rule.
+- A profile sign-in signed from the ContinuID pointer falls back to a fresh AUTH wallet only when the
+  validator definitively rejects it (before, also after an HTTP or GraphQL error).
+- `knishio_graphql_propose_molecule` sends a valid request (before, it wrapped the mutation twice and
+  no validator could read it), and its `success` means the molecule was accepted.
+- `knishio_client_propose_molecule` returns `KNISHIO_ERROR_MOLECULAR_HASH_MISSING` for a molecule
+  without a hash.
+- Debug logging names mutations instead of printing their bodies, which carry signatures.
 - The guest and profile sign-ins now return the result of setting the transport key (before, it
   was ignored). A refused or unsettable key fails the sign-in and clears the token it brought.
+- **A failed read of the ContinuID head no longer leads to a signature.** Every write, and the
+  profile sign-in, first asks the validator for the identity's signing position. When that read
+  failed (an HTTP error, GraphQL errors, a missing or malformed field, a wallet of another bundle or
+  token, a timeout, a dropped connection), a write was signed anyway, always at the same constant
+  position, so two writes could use one one-time key twice. These calls now return an error and sign
+  and send nothing. Only an explicit `null` counts as an identity that has not written yet, and it
+  starts at a fresh random position. `knishio_client_query_continuId` reports such replies with
+  `success` false and an `error_message`.
+- A profile sign-in whose ContinuID pointer is not a USER wallet of the secret now returns
+  `KNISHIO_ERROR_INVALID_RESPONSE` or `KNISHIO_ERROR_WALLET_MISMATCH` (before, it signed in from a
+  fresh AUTH wallet).
+- `knishio_client_claim_shadow_wallets` stops at the first claim that returns an error and returns
+  that error, with the claims made before it in `*result` (before, it went on, returned
+  `KNISHIO_SUCCESS`, and left uninitialized entries in `results`).
 
 ## [1.9.0] — 2026-12-08
 

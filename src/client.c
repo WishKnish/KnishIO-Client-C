@@ -104,8 +104,8 @@ static bool key_matches_pin(const char* key_b64, const char* pin) {
             && digest_len * 2 == KNISHIO_KEY_FINGERPRINT_HEX_LEN) {
             char hex[KNISHIO_KEY_FINGERPRINT_HEX_LEN + 1];
             for (unsigned int i = 0; i < digest_len; i++) {
-                hex[2 * i] = HEX_DIGITS[digest[i] >> 4];
-                hex[(2 * i) + 1] = HEX_DIGITS[digest[i] & 0x0f];
+                hex[2 * i] = HEX_DIGITS[(unsigned int)digest[i] >> 4U];
+                hex[(2 * i) + 1] = HEX_DIGITS[(unsigned int)digest[i] & 0x0fU];
             }
             hex[KNISHIO_KEY_FINGERPRINT_HEX_LEN] = '\0';
             match = strcmp(hex, pin) == 0;
@@ -238,6 +238,7 @@ void knishio_client_destroy(knishio_client_t *client) {
     if (client->cipher_server_pubkey) knishio_free(client->cipher_server_pubkey);
     if (client->cipher_wallet) knishio_wallet_free(client->cipher_wallet);
 
+
     // Free the client structure
     knishio_free(client);
 }
@@ -346,6 +347,16 @@ knishio_error_t knishio_client_execute_graphql(
     const knishio_graphql_operation_t* operation,
     knishio_graphql_response_t** response
 ) {
+    knishio_dispatch_t dispatch = {0};
+    return knishio_client_execute_dispatch(client, operation, &dispatch, response);
+}
+
+knishio_error_t knishio_client_execute_dispatch(
+    knishio_client_t* client,
+    const knishio_graphql_operation_t* operation,
+    knishio_dispatch_t* dispatch,
+    knishio_graphql_response_t** response
+) {
     if (!client || !operation || !response) {
         return KNISHIO_ERROR_INVALID_ARGS;
     }
@@ -360,6 +371,9 @@ knishio_error_t knishio_client_execute_graphql(
         .auth_token = client->auth_token,
         .debug_mode = false
     };
+    if (!dispatch->recovery_digest) {
+        knishio_forget_last_unexecuted();  /* another request than the molecule's: a new operation */
+    }
     /* PQ-transport Phase E: wrap the operation in the ML-KEM CipherHash envelope when encryption is
      * enabled + the operation isn't bypassed. Encrypt the FULL body string (the validator recovers
      * it as a JSON string value and parses the inner request).
@@ -377,7 +391,7 @@ knishio_error_t knishio_client_execute_graphql(
     knishio_graphql_operation_t cipher_op;
     const knishio_graphql_operation_t* exec_op = operation;
 
-    if (client->cipher_enabled && cipher_should_encrypt(operation)) {
+    if (client->cipher_enabled && !dispatch->plaintext && cipher_should_encrypt(operation)) {
         if (!client->cipher_wallet || !client->cipher_server_pubkey
             || client->cipher_server_pubkey[0] == '\0') {
             /* Authorized wallet / server public key missing — never send this in the clear.
@@ -403,7 +417,10 @@ knishio_error_t knishio_client_execute_graphql(
                 cJSON* v = cJSON_Parse(operation->variables_json);
                 cJSON_AddItemToObject(body_json, "variables", v ? v : cJSON_CreateObject());
             }
-            body = cJSON_PrintUnformatted(body_json);
+            const bool complete = !dispatch->recovery_digest
+                || cJSON_AddStringToObject(cJSON_AddObjectToObject(body_json, "extensions"),
+                                           "knishioRecovery", dispatch->recovery_digest);
+            body = complete ? cJSON_PrintUnformatted(body_json) : NULL;
             cJSON_Delete(body_json);
         }
         if (!body) {
@@ -435,7 +452,13 @@ knishio_error_t knishio_client_execute_graphql(
         encrypted_request = true;
     }
 
-    knishio_error_t error = knishio_graphql_execute(&gql, exec_op, response);
+    /* The receipt digest of an encrypted request is inside the envelope, never next to it. */
+    const char* recovery_digest = dispatch->recovery_digest;
+    if (encrypted_request) {
+        dispatch->recovery_digest = NULL;
+    }
+    knishio_error_t error = knishio_graphql_execute_dispatch(&gql, exec_op, operation->is_mutation, dispatch, response);
+    dispatch->recovery_digest = recovery_digest;
 
     /* Decrypt the CipherHash response envelope back to the inner GraphQL response JSON and derive
      * success, errors and molecularHash from THAT, as the ORIGINAL operation: the envelope reply
@@ -462,6 +485,7 @@ knishio_error_t knishio_client_execute_graphql(
             free(inner);
         } else {
             (*response)->success = false;
+            dispatch->unreadable = true;
             if (!(*response)->errors) {
                 (*response)->errors =
                     knishio_strdup("[{\"message\":\"CipherHash response could not be decrypted\"}]");

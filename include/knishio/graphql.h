@@ -167,11 +167,18 @@ void knishio_graphql_response_free(knishio_graphql_response_t* response);
 /* Essential GraphQL operations (80/20 rule) */
 
 /**
- * @brief Propose molecule to the network
+ * @brief Propose a signed molecule to the network, once
+ *
+ * The process remembers the signing position: another molecule signed there is not sent
+ * (KNISHIO_ERROR_OUTCOME_UNKNOWN names the first one, see operations/recovery.h); the identical molecule
+ * may be sent again.
+ *
  * @param client GraphQL client
  * @param molecule Molecule to propose
- * @param result Output proposal result
- * @return Success or error code
+ * @param result Output proposal result; success is true when the molecule was accepted
+ * @return KNISHIO_SUCCESS when the validator accepted or rejected it, KNISHIO_ERROR_OUTCOME_UNKNOWN
+ *         when its answer was lost (see operations/recovery.h), another error when it was not executed:
+ *         then knishio_last_unexecuted_molecule() has its handle
  */
 knishio_error_t knishio_graphql_propose_molecule(
     knishio_graphql_client_t* client,

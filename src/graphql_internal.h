@@ -15,6 +15,38 @@
 extern "C" {
 #endif
 
+/** How one operation is sent, and how far it got. */
+typedef struct {
+    const char* recovery_digest;  /**< extensions.knishioRecovery of the request, or NULL */
+    bool plaintext;               /**< skip CipherHash on an encrypted client */
+    bool sent;                    /**< Output: the request may have reached the server */
+    bool unreadable;              /**< Output: the reply to an encrypted request did not decrypt */
+} knishio_dispatch_t;
+
+/**
+ * @brief knishio_graphql_execute with the details of `dispatch`
+ *
+ * A mutation, or an operation with `once` set (the CipherHash envelope of one), is transmitted at
+ * most once and its bodies are not logged.
+ */
+knishio_error_t knishio_graphql_execute_dispatch(
+    knishio_graphql_client_t* client,
+    const knishio_graphql_operation_t* operation,
+    bool once,
+    knishio_dispatch_t* dispatch,
+    knishio_graphql_response_t** response
+);
+
+typedef struct knishio_client knishio_client_t;
+
+/** @brief knishio_client_execute_graphql with the details of `dispatch` */
+knishio_error_t knishio_client_execute_dispatch(
+    knishio_client_t* client,
+    const knishio_graphql_operation_t* operation,
+    knishio_dispatch_t* dispatch,
+    knishio_graphql_response_t** response
+);
+
 /**
  * @brief (Re)derive a response from a GraphQL reply body
  *

@@ -14,6 +14,7 @@
 #include "knishio/json/parser.h"
 #include "knishio/json/builder.h"
 #include "graphql_internal.h"
+#include "http_internal.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -35,11 +36,11 @@
 static knishio_error_t copy_graphql_string(char** dest, const char* src);
 static void free_graphql_string(char** field);
 static knishio_error_t parse_balance_response(const char* response_json, knishio_balance_result_t* result);
-static knishio_error_t parse_proposal_response(const char* response_json, knishio_proposal_result_t* result);
 static knishio_error_t extract_graphql_errors(knishio_json_t* response_json, char** errors_json);
 static void set_graphql_error(knishio_graphql_client_t* client, const char* error);
 static void clear_graphql_error(knishio_graphql_client_t* client);
-static knishio_error_t build_graphql_request_json(const char* query, const char* variables_json, knishio_json_t** request_json);
+static knishio_error_t build_graphql_request_json(const char* query, const char* variables_json,
+                                                  const char* recovery_digest, knishio_json_t** request_json);
 
 /* GraphQL client lifecycle functions */
 
@@ -165,6 +166,18 @@ knishio_error_t knishio_graphql_execute(
     const knishio_graphql_operation_t* operation,
     knishio_graphql_response_t** response
 ) {
+    knishio_dispatch_t dispatch = {0};
+    return knishio_graphql_execute_dispatch(client, operation, operation && operation->is_mutation,
+                                            &dispatch, response);
+}
+
+knishio_error_t knishio_graphql_execute_dispatch(
+    knishio_graphql_client_t* client,
+    const knishio_graphql_operation_t* operation,
+    bool once,
+    knishio_dispatch_t* dispatch,
+    knishio_graphql_response_t** response
+) {
     if (!client || !operation || !response) {
         return KNISHIO_ERROR_INVALID_ARGS;
     }
@@ -179,7 +192,8 @@ knishio_error_t knishio_graphql_execute(
     
     /* Build GraphQL request JSON using JSON builder */
     knishio_json_t* request_json = NULL;
-    knishio_error_t error = build_graphql_request_json(operation->query, operation->variables_json, &request_json);
+    knishio_error_t error = build_graphql_request_json(operation->query, operation->variables_json,
+                                                       dispatch->recovery_digest, &request_json);
     if (error != KNISHIO_SUCCESS) {
         set_graphql_error(client, "Failed to build GraphQL request JSON");
         return error;
@@ -198,16 +212,19 @@ knishio_error_t knishio_graphql_execute(
         return KNISHIO_ERROR_MEMORY;
     }
 
-    /* Log request if debug mode enabled */
+    /* Log request if debug mode enabled (a mutation carries signatures or secrets: name only) */
     if (client->debug_mode) {
-        knishio_log(KNISHIO_LOG_DEBUG, "GraphQL Request: %s", request_str);
+        knishio_log(KNISHIO_LOG_DEBUG, "GraphQL Request: %s",
+                    once ? (operation->name ? operation->name : "mutation") : request_str);
     }
 
     /* Execute HTTP request — POST the full body to the endpoint as-is (base_url is already the full
      * GraphQL endpoint; X-Auth-Token + insecure-TLS ride on the http client). */
     knishio_http_response_t* http_response = NULL;
-    knishio_error_t post_error = knishio_http_post(
-        client->http_client, "", request_str, "application/json", &http_response);
+    knishio_error_t post_error = once
+        ? knishio_http_post_once(client->http_client, "", request_str, "application/json",
+                                 &dispatch->sent, &http_response)
+        : knishio_http_post(client->http_client, "", request_str, "application/json", &http_response);
     knishio_free(request_str);
     
     if (post_error != KNISHIO_SUCCESS || !http_response) {
@@ -226,7 +243,7 @@ knishio_error_t knishio_graphql_execute(
     resp->status_code = http_response->status_code;
 
     /* Log response if debug mode enabled */
-    if (http_response->data && client->debug_mode) {
+    if (http_response->data && client->debug_mode && !once) {
         knishio_log(KNISHIO_LOG_DEBUG, "GraphQL Response: %s", http_response->data);
     }
 
@@ -369,93 +386,8 @@ void knishio_graphql_response_free(knishio_graphql_response_t* response) {
     knishio_free(response);
 }
 
-/* Essential GraphQL operations with enhanced JSON building */
-
-knishio_error_t knishio_graphql_propose_molecule(
-    knishio_graphql_client_t* client,
-    const knishio_molecule_t* molecule,
-    knishio_proposal_result_t** result
-) {
-    if (!client || !molecule || !result) {
-        return KNISHIO_ERROR_INVALID_ARGS;
-    }
-
-    /* Create result structure */
-    knishio_error_t error = knishio_proposal_result_create(result);
-    if (error != KNISHIO_SUCCESS) {
-        return error;
-    }
-
-    /* Build GraphQL mutation using JSON builder */
-    char* molecule_json = NULL;
-    error = knishio_molecule_to_json(molecule, &molecule_json);
-    if (error != KNISHIO_SUCCESS) {
-        knishio_proposal_result_free(*result);
-        *result = NULL;
-        return error;
-    }
-
-    /* Use JSON builder for better GraphQL construction */
-    knishio_json_object_builder_t* mutation_builder = knishio_json_build_propose_molecule_mutation(molecule_json);
-    knishio_free(molecule_json);
-    
-    if (!mutation_builder) {
-        knishio_proposal_result_free(*result);
-        *result = NULL;
-        return KNISHIO_ERROR_MEMORY;
-    }
-
-    /* Build and serialize the mutation */
-    knishio_json_t* mutation_json = knishio_json_object_build(mutation_builder);
-    knishio_json_object_builder_free(mutation_builder);
-    
-    if (!mutation_json) {
-        knishio_proposal_result_free(*result);
-        *result = NULL;
-        return KNISHIO_ERROR_MEMORY;
-    }
-
-    /* Serialize the built mutation object before POSTing — knishio_http_post_graphql takes a
-     * const char* body, not a knishio_json_t* (mirror knishio_graphql_execute's serialize step). */
-    char* mutation_str = knishio_json_serialize(mutation_json, false);
-    knishio_json_free(mutation_json);
-    if (!mutation_str) {
-        knishio_proposal_result_free(*result);
-        *result = NULL;
-        return KNISHIO_ERROR_MEMORY;
-    }
-
-    /* Execute the mutation using enhanced HTTP client */
-    knishio_http_response_t* response = NULL;
-    knishio_error_t post_error = knishio_http_post_graphql(client->http_client, mutation_str, NULL, &response);
-    knishio_free(mutation_str);
-    
-    if (post_error != KNISHIO_SUCCESS || !response) {
-        error = KNISHIO_ERROR_NETWORK;
-    } else {
-        /* Parse response */
-        (*result)->status_code = response->status_code;
-        (*result)->success = (response->status_code >= 200 && response->status_code < 300);
-        
-        if (response->data) {
-            /* Copy full response */
-            copy_graphql_string(&(*result)->response_json, response->data);
-            
-            /* Parse for molecular hash and other data */
-            error = parse_proposal_response(response->data, *result);
-        }
-        
-        knishio_http_response_free(response);
-    }
-
-    /* Handle error cases */
-    if (error != KNISHIO_SUCCESS) {
-        knishio_proposal_result_free(*result);
-        *result = NULL;
-    }
-
-    return error;
-}
+/* Essential GraphQL operations with enhanced JSON building (knishio_graphql_propose_molecule is in
+ * proposal.c, with every other way a signed molecule is sent) */
 
 knishio_error_t knishio_graphql_query_balance(
     knishio_graphql_client_t* client,
@@ -760,39 +692,6 @@ static knishio_error_t parse_balance_response(const char* response_json, knishio
     return KNISHIO_SUCCESS;
 }
 
-static knishio_error_t parse_proposal_response(const char* response_json, knishio_proposal_result_t* result) {
-    if (!response_json || !result) {
-        return KNISHIO_ERROR_INVALID_ARGS;
-    }
-
-    /* Enhanced JSON parsing */
-    char* error_msg = NULL;
-    knishio_json_t* json = knishio_json_parse(response_json, &error_msg);
-    if (!json) {
-        if (error_msg) {
-            knishio_free(error_msg);
-        }
-        return KNISHIO_ERROR_INVALID_STATE;
-    }
-
-    /* Extract proposal data from GraphQL response structure */
-    knishio_json_t* data = knishio_json_object_get(json, "data");
-    if (data) {
-        knishio_json_t* propose_result = knishio_json_object_get(data, "ProposeMolecule");
-        if (propose_result) {
-            const char* hash = knishio_json_get_string_path(propose_result, "molecularHash");
-            if (hash) {
-                copy_graphql_string(&result->molecular_hash, hash);
-            }
-            knishio_json_free(propose_result);
-        }
-        knishio_json_free(data);
-    }
-
-    knishio_json_free(json);
-    return KNISHIO_SUCCESS;
-}
-
 static knishio_error_t extract_graphql_errors(knishio_json_t* response_json, char** errors_json) {
     if (!response_json || !errors_json) {
         return KNISHIO_ERROR_INVALID_ARGS;
@@ -829,7 +728,8 @@ static void clear_graphql_error(knishio_graphql_client_t* client) {
     client->last_error = NULL; */
 }
 
-static knishio_error_t build_graphql_request_json(const char* query, const char* variables_json, knishio_json_t** request_json) {
+static knishio_error_t build_graphql_request_json(const char* query, const char* variables_json,
+                                                  const char* recovery_digest, knishio_json_t** request_json) {
     if (!query || !request_json) {
         return KNISHIO_ERROR_INVALID_ARGS;
     }
@@ -855,6 +755,18 @@ static knishio_error_t build_graphql_request_json(const char* query, const char*
         }
         if (error_msg) {
             knishio_free(error_msg);
+        }
+    }
+
+    if (recovery_digest) {
+        knishio_json_object_builder_t* extensions = knishio_json_object_builder_create();
+        const bool added = extensions
+            && knishio_json_object_set_string(extensions, "knishioRecovery", recovery_digest)
+            && knishio_json_object_set_object(builder, "extensions", extensions);
+        knishio_json_object_builder_free(extensions);
+        if (!added) {
+            knishio_json_object_builder_free(builder);
+            return KNISHIO_ERROR_MEMORY;
         }
     }
 

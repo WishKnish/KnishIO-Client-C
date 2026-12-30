@@ -158,7 +158,7 @@ knishio_error_t knishio_client_create_wallet(
     if (error != KNISHIO_SUCCESS) {
         goto cleanup;
     }
-    error = knishio_molecule_sign(molecule, source->bundle_hash, false, true);
+    error = knishio_client_sign_molecule(client, molecule, source->bundle_hash);
     if (error != KNISHIO_SUCCESS) {
         goto cleanup;
     }
@@ -445,6 +445,90 @@ knishio_error_t knishio_client_query_bundle(
     return KNISHIO_SUCCESS;
 }
 
+/* Copies the string member `name` of `node` to *out (NULL when absent, null or not a string);
+ * false when the copy cannot be allocated. */
+static bool copy_member(const cJSON* node, const char* name, char** out) {
+    const char* text = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(node, name));
+    *out = text ? knishio_strdup(text) : NULL;
+    return !text || *out;
+}
+
+/* Whether the member `name` of `node` is a string of 64 hexadecimal characters. */
+static bool has_hex64_member(const cJSON* node, const char* name) {
+    const char* text = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(node, name));
+    return text && strlen(text) == 64 && knishio_is_valid_hex(text);
+}
+
+/* Why `head` (data.ContinuId) is not a wallet `bundle` can sign with, or NULL when it is one. */
+static const char* continuid_wallet_defect(const cJSON* head, const char* bundle) {
+    const char* token = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(head, "tokenSlug"));
+    const char* owner = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(head, "bundleHash"));
+    if (!cJSON_IsObject(head)) {
+        return "ContinuId is neither a wallet nor null";
+    }
+    if (!owner || strcmp(owner, bundle) != 0) {
+        return "ContinuId names another bundle";
+    }
+    if (!token || strcmp(token, "USER") != 0) {
+        return "ContinuId is not a USER wallet";
+    }
+    if (!has_hex64_member(head, "position")) {
+        return "ContinuId has no valid position";
+    }
+    if (!has_hex64_member(head, "address")) {
+        return "ContinuId has no valid address";
+    }
+    return NULL;
+}
+
+/* Fills `res` from the reply to QueryContinuId. Success with a wallet, or success without one for
+ * an explicit null (a bundle that has not written yet). Anything else a reply can hold is a
+ * failed read (success false + error_message): it must never be taken for a new identity. */
+static knishio_error_t decode_continuid(
+    const knishio_graphql_response_t* response,
+    const char* bundle,
+    knishio_continuId_result_t* res
+) {
+    cJSON* root = response->data ? cJSON_ParseWithOpts(response->data, NULL, true) : NULL;
+    const cJSON* errors = cJSON_GetObjectItemCaseSensitive(root, "errors");
+    const cJSON* head = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(root, "data"), "ContinuId");
+    const char* defect = NULL;
+    if (response->status_code < 200 || response->status_code >= 300) {
+        defect = "ContinuId query failed: unexpected HTTP status";
+    } else if (!root) {
+        defect = "ContinuId reply is not JSON";
+    } else if (errors && !cJSON_IsNull(errors) && !(cJSON_IsArray(errors) && cJSON_GetArraySize(errors) == 0)) {
+        defect = "ContinuId query returned errors";
+    } else if (!head) {
+        defect = "ContinuId is missing from the reply";
+    } else if (!cJSON_IsNull(head)) {
+        defect = continuid_wallet_defect(head, bundle);
+    }
+
+    bool copied = true;
+    if (defect) {
+        res->error_message = knishio_strdup(response->errors ? response->errors : defect);
+        copied = res->error_message != NULL;
+    } else {
+        res->bundle_hash = knishio_strdup(bundle);
+        copied = res->bundle_hash != NULL;
+        if (copied && cJSON_IsObject(head)) {
+            knishio_wallet_t* wallet = knishio_calloc(1, sizeof(knishio_wallet_t));
+            res->wallet = wallet;
+            copied = wallet
+                && copy_member(head, "position", &wallet->position)
+                && copy_member(head, "address", &wallet->address)
+                && copy_member(head, "tokenSlug", &wallet->token)
+                && copy_member(head, "bundleHash", &wallet->bundle_hash)
+                && copy_member(head, "pubkey", &wallet->pubkey)
+                && copy_member(head, "characters", &wallet->characters);
+        }
+        res->success = copied;
+    }
+    cJSON_Delete(root);
+    return copied ? KNISHIO_SUCCESS : KNISHIO_ERROR_MEMORY;
+}
+
 /* Query ContinuId */
 knishio_error_t knishio_client_query_continuId(
     knishio_client_t* client,
@@ -454,12 +538,26 @@ knishio_error_t knishio_client_query_continuId(
     if (!client || !result) {
         return KNISHIO_ERROR_INVALID_ARGS;
     }
-    
+    *result = NULL;
+
+    char* own_bundle = NULL;
+    if (!bundle) {
+        knishio_error_t own_error = knishio_client_own_bundle(client, &own_bundle);
+        if (own_error != KNISHIO_SUCCESS) {
+            return own_error;
+        }
+        bundle = own_bundle;
+    }
+
     /* Build variables — the ContinuID chain is the USER token relay. */
-    char variables[512] = "{}";
-    if (bundle) {
-        snprintf(variables, sizeof(variables),
-                 "{\"bundle\":\"%s\",\"token\":\"USER\"}", bundle);
+    cJSON* vars = cJSON_CreateObject();
+    const bool built = vars && cJSON_AddStringToObject(vars, "bundle", bundle)
+        && cJSON_AddStringToObject(vars, "token", "USER");
+    char* variables = built ? cJSON_PrintUnformatted(vars) : NULL;
+    cJSON_Delete(vars);
+    if (!variables) {
+        knishio_free(own_bundle);
+        return KNISHIO_ERROR_MEMORY;
     }
 
     /* Execute through the client transport (TLS settings, auth header, the valid-body
@@ -473,79 +571,20 @@ knishio_error_t knishio_client_query_continuId(
         .is_mutation = false
     };
 
+    knishio_continuId_result_t* res = NULL;
     knishio_error_t error = knishio_client_execute_graphql(client, &operation, &response);
+    cJSON_free(variables);
+    if (error == KNISHIO_SUCCESS) {
+        res = knishio_calloc(1, sizeof(knishio_continuId_result_t));
+        error = res ? decode_continuid(response, bundle, res) : KNISHIO_ERROR_MEMORY;
+    }
+    knishio_graphql_response_free(response);
+    knishio_free(own_bundle);
     if (error != KNISHIO_SUCCESS) {
+        knishio_continuId_result_free(res);
         return error;
     }
-
-    /* Create result */
-    knishio_continuId_result_t* res = knishio_calloc(1, sizeof(knishio_continuId_result_t));
-    if (!res) {
-        knishio_graphql_response_free(response);
-        return KNISHIO_ERROR_MEMORY;
-    }
-
-    if (response->success && response->data) {
-        res->success = true;
-
-        /* The validator's ContinuId returns a Wallet DIRECTLY at data.ContinuId (fields:
-         * position/address/tokenSlug/bundleHash/pubkey/characters). A null data.ContinuId means
-         * the bundle has no ContinuID yet (genesis) -> res->wallet = NULL (NOT an error).
-         * NOTE: knishio_json_get_string_path is use-after-free — navigate with get_path +
-         * get_string and COPY each value out BEFORE freeing the node. */
-        knishio_json_t* json_root = knishio_json_parse(response->data, NULL);
-        if (json_root) {
-            knishio_json_t* cid = knishio_json_get_path(json_root, "data.ContinuId");
-            if (cid && knishio_json_get_type(cid) == KNISHIO_JSON_OBJECT) {
-                knishio_wallet_t* wallet = knishio_calloc(1, sizeof(knishio_wallet_t));
-                if (wallet) {
-                    static const char* fields[] = {
-                        "position", "address", "tokenSlug", "bundleHash", "pubkey", "characters"
-                    };
-                    char* vals[6] = {0};
-                    for (size_t i = 0; i < 6; i++) {
-                        knishio_json_t* node = knishio_json_get_path(cid, fields[i]);
-                        if (node) {
-                            const char* s = knishio_json_get_string(node);
-                            if (s) vals[i] = knishio_strdup(s);
-                            knishio_json_free(node);
-                        }
-                    }
-                    wallet->position    = vals[0];
-                    wallet->address     = vals[1];
-                    wallet->token       = vals[2];
-                    wallet->bundle_hash = vals[3] ? vals[3] : (bundle ? knishio_strdup(bundle) : NULL);
-                    wallet->pubkey      = vals[4];
-                    wallet->characters  = vals[5];
-                    res->wallet = wallet;
-                    if (wallet->bundle_hash) res->bundle_hash = knishio_strdup(wallet->bundle_hash);
-                } else {
-                    res->success = false;
-                    res->error_message = knishio_strdup("Failed to allocate memory for ContinuId wallet");
-                }
-                knishio_json_free(cid);
-            } else {
-                /* Genesis: no ContinuID registered for this bundle yet. */
-                if (cid) knishio_json_free(cid);
-                res->wallet = NULL;
-                if (bundle) res->bundle_hash = knishio_strdup(bundle);
-            }
-
-            knishio_json_free(json_root);
-        } else {
-            res->success = false;
-            res->error_message = knishio_strdup("Failed to parse ContinuId JSON response");
-        }
-    } else {
-        res->success = false;
-        res->error_message = response->errors ?
-            knishio_strdup(response->errors) :
-            knishio_strdup("Query failed");
-    }
-
-    knishio_graphql_response_free(response);
     *result = res;
-    
     return KNISHIO_SUCCESS;
 }
 

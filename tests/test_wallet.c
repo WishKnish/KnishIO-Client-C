@@ -374,6 +374,13 @@ void test_client_source_wallet_is_real(void) {
     TEST_ASSERT_EQUAL(64, strlen(wallet->bundle_hash));
     TEST_ASSERT_EQUAL_STRING("USER", wallet->token);
 
+    /* No shared position: a signature with this wallet can never repeat a one-time key. */
+    knishio_wallet_t* second = NULL;
+    TEST_ASSERT_EQUAL(KNISHIO_SUCCESS, knishio_client_get_source_wallet(client, "USER", &second));
+    TEST_ASSERT_TRUE(strcmp(wallet->position, second->position) != 0);
+    TEST_ASSERT_TRUE(strcmp(wallet->position, KNISHIO_FIXED_POSITION) != 0);
+    knishio_wallet_free(second);
+
     knishio_wallet_free(wallet);
     knishio_free(secret);
     knishio_client_destroy(client);

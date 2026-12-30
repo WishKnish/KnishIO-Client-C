@@ -60,6 +60,8 @@
 #include "knishio/operations/wallet.h"
 #include "knishio/wallet.h"
 
+#include "echo_hash.h"
+
 static int g_failures = 0;
 
 static void check(bool ok, const char *name, const char *detail) {
@@ -190,9 +192,11 @@ static void *serve(void *arg) {
         }
         char *body = read_request(fd);
         const char *reply = "{\"errors\":[{\"message\":\"unreadable request\"}]}";
+        char *echoed = NULL;
         pthread_mutex_lock(&s->lock);
         if (body) {
-            reply = route(s, body);
+            echoed = echo_molecular_hash(route(s, body), body);
+            reply = echoed;
             if (s->request_count < MAX_REQUESTS) {
                 s->requests[s->request_count++] = body;
                 body = NULL;
@@ -207,12 +211,18 @@ static void *serve(void *arg) {
         if (send_all(fd, head, (size_t)head_len)) {
             send_all(fd, reply, strlen(reply));
         }
+        cJSON_free(echoed);
         close(fd);
     }
     return NULL;
 }
 
+/* The balance wallet's position, new for each server: the process remembers every one it signed at. */
+static char POS_REGULAR[65];
+
 static bool server_start(stub_server_t *s) {
+    static unsigned int servers = 0;
+    snprintf(POS_REGULAR, sizeof POS_REGULAR, "a1%062x", ++servers);
     memset(s, 0, sizeof(*s));
     pthread_mutex_init(&s->lock, NULL);
     s->listen_fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -302,8 +312,6 @@ static const char *meta_value(const knishio_atom_t *atom, const char *key) {
 static char *g_secret = NULL;
 static char *g_bundle = NULL;
 
-static const char *const POS_REGULAR =
-    "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
 static const char *const POS_BUFFER =
     "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
 

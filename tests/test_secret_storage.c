@@ -790,7 +790,11 @@ static void test_client_secret_storage_jit_unwrap(void) {
     err = knishio_client_get_source_wallet(clientB, "USER", &walletB);
     check(err == KNISHIO_SUCCESS && walletB != NULL, "client B get_source_wallet succeeded (JIT unwrap)", NULL);
     if (walletA && walletB) {
-        check(strcmp(walletB->address, walletA->address) == 0, "wallet B address matches wallet A", walletB->address);
+        knishio_wallet_t *derived = NULL;
+        knishio_wallet_create_with_ots_version(&derived, secret, "USER", walletB->position, walletB->ots_version);
+        check(derived && strcmp(walletB->address, derived->address) == 0,
+              "wallet B's address is derived from the original secret", walletB->address);
+        if (derived) knishio_wallet_free(derived);
         check(strcmp(walletB->bundle_hash, walletA->bundle_hash) == 0, "wallet B bundle matches wallet A", walletB->bundle_hash);
         check(strcmp(walletB->secret, secret) == 0, "wallet B derived secret matches original", NULL);
     }

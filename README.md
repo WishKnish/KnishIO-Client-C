@@ -464,6 +464,54 @@ knishio_molecule_free_deep(molecule);
 knishio_wallet_free(source_wallet);
 ```
 
+## When the outcome is unknown
+
+Every signed molecule is sent once. If the reply is lost, or does not say what the node decided, the call returns `KNISHIO_ERROR_OUTCOME_UNKNOWN`: the molecule may have been accepted. Do not send a replacement. Ask the node instead:
+
+```c
+knishio_error_t error = knishio_client_create_meta(client, "MyMetaType", "MetaId123", meta, 1, &molecular_hash);
+if (error == KNISHIO_ERROR_OUTCOME_UNKNOWN) {
+    knishio_recovery_handle_t* handle = knishio_last_unknown_outcome();  /* on the same thread */
+    knishio_molecule_status_t status = KNISHIO_MOLECULE_STATUS_UNKNOWN;
+    char* reason = NULL;
+    error = knishio_client_resolve_outcome(client, handle, &status, &reason);
+    if (error == KNISHIO_SUCCESS && status == KNISHIO_MOLECULE_STATUS_ACCEPTED) {
+        printf("Accepted: %s\n", knishio_recovery_handle_get_molecular_hash(handle));
+    }
+    free(reason);
+    knishio_recovery_handle_free(handle);
+}
+```
+
+- `PENDING`: ask again later. `UNKNOWN`: this node cannot tell, which is not a rejection; `knishio_client_resubmit` sends the identical molecule once more.
+- To resolve after a restart, store the text of `knishio_recovery_handle_serialize` and read it with `knishio_recovery_handle_deserialize`. It contains a recovery secret: protect it like a password.
+- Resolving needs no session. After a lost sign-in, create a client with `knishio_client_create` on the same endpoint, resolve the sign-in, and sign in again once it is accepted.
+
+### When a signed molecule is refused, rejected or not sent
+
+A signature uses up its signing position, whatever happens to the molecule afterwards. While your program runs, the SDK remembers every position its clients signed at, together for all clients and threads. It does not sign a different molecule there. The call returns `KNISHIO_ERROR_OUTCOME_UNKNOWN`, and `knishio_last_unknown_outcome_reason()` names the earlier molecule and says what became of it.
+
+- **Refused with an HTTP status:** `KNISHIO_ERROR_UNAUTHENTICATED` (401, 403) or `KNISHIO_ERROR_HTTP_REQUEST` (400, 404, 413, 429). The molecule was not executed, so send the identical one before writing anything else:
+
+```c
+if (error == KNISHIO_ERROR_UNAUTHENTICATED) {
+    knishio_recovery_handle_t* handle = knishio_last_unexecuted_molecule();  /* on the same thread, right away */
+    knishio_graphql_response_t* response = NULL;
+    knishio_client_clear_auth(client);  /* the node no longer knows this session */
+    error = knishio_client_resubmit(client, handle, &response);  /* signs in for this one request */
+    if (error == KNISHIO_SUCCESS && response->success) {
+        error = knishio_client_authenticate(client, secret, false);  /* and carry on */
+    }
+    knishio_graphql_response_free(response);
+    knishio_recovery_handle_free(handle);
+}
+```
+
+- **Rejected by the ledger:** correct the write and call the operation again. The node normally moves the identity to a new position after a rejection. If it did not, the next write is refused. Then `knishio_client_resubmit` helps only when the reason was temporary (the node was catching up or out of storage, or the cell was inactive); take the handle with `knishio_last_unexecuted_molecule()` right after the rejection. Otherwise this process cannot use the position again.
+- **Signed but not sent** (a refused connection, a DNS, TLS or encryption failure): the call returns its usual error, such as `KNISHIO_ERROR_NETWORK`. Take the handle with `knishio_last_unexecuted_molecule()` in the same way, and call `knishio_client_resubmit` once the node is reachable. If that function returns `NULL`, nothing was signed: call the operation again.
+
+**What this does not cover:** other processes that use the same secret, a restart of your program, and molecules you sign with `knishio_molecule_sign()` until you submit them through a client. Let one process write for an identity at a time. To carry on after a restart, store the text of the handle, and resolve or resubmit it before you write anything else.
+
 ## The Hard Way: DIY Everything
 
 This method builds the wallets and the molecule by hand, signs and verifies it locally, and prints the JSON a node expects inside a `ProposeMolecule` mutation. It needs no node and runs as is:

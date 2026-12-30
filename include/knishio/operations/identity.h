@@ -115,7 +115,11 @@ knishio_error_t knishio_client_claim_shadow_wallet(
 /**
  * @brief Claim all shadow wallets for token
  * Equivalent to JavaScript: client.claimShadowWallets({ token })
- * 
+ *
+ * Claims one wallet after another. A claim the validator refuses does not stop the batch; a claim
+ * that returns an error does, and that error is returned. *result then holds the claims made
+ * before it (free it as usual); set *result to NULL before the call to tell the two apart.
+ *
  * @param client KnishIO client instance
  * @param params Claim parameters
  * @param result Output claim results (allocated, must be freed)

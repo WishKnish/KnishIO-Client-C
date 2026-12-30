@@ -20,6 +20,7 @@
 #include "knishio/operations/transfer.h"
 #include "knishio/operations/wallet.h"
 #include "knishio/operations/token.h"
+#include "knishio/operations/recovery.h"
 
 /* Core includes */
 #include "knishio/client.h"
@@ -74,7 +75,9 @@ knishio_error_t knishio_client_configure_auth(
  * token on the client.
  *
  * @return KNISHIO_SUCCESS, KNISHIO_ERROR_AUTHORIZATION_REJECTED when the validator refuses the
- *         authorization, or a transport error
+ *         authorization, KNISHIO_ERROR_OUTCOME_UNKNOWN when its answer was lost (resolve it before
+ *         signing in again, see operations/recovery.h), KNISHIO_ERROR_UNAUTHENTICATED or
+ *         KNISHIO_ERROR_HTTP_REQUEST when it was refused with an HTTP status, or a transport error
  */
 knishio_error_t knishio_client_authenticate(
     knishio_client_t* client,
@@ -86,7 +89,11 @@ knishio_error_t knishio_client_authenticate(
  * @brief Initialize client with authentication
  * Combines client creation with auth token request
  * Equivalent to JS: new KnishIOClient() + requestAuthToken()
- * 
+ *
+ * On failure the client is destroyed and *client is NULL. After KNISHIO_ERROR_OUTCOME_UNKNOWN,
+ * knishio_last_unknown_outcome() still has the sign-in's handle; resolve it with a client from
+ * knishio_client_create() on the same endpoint.
+ *
  * @param client Output client pointer
  * @param uri GraphQL endpoint URI
  * @param secret User secret for authentication
@@ -166,9 +173,11 @@ knishio_error_t knishio_client_retrieve_secret(
 );
 
 /**
- * @brief Get source wallet for operations
- * Equivalent to JavaScript: client.getSourceWallet()
- * 
+ * @brief A new wallet of the client's identity at a fresh random position (no ledger is read)
+ *
+ * It is not the wallet the validator expects a USER write to be signed with: use
+ * knishio_client_get_source_wallet_continuid for that.
+ *
  * @param client KnishIO client instance
  * @param token Token type (optional)
  * @param wallet Output wallet (allocated, must be freed)
@@ -182,15 +191,21 @@ knishio_error_t knishio_client_get_source_wallet(
 
 /**
  * @brief Get the signing source wallet at the bundle's live on-ledger ContinuID position.
- * Equivalent to JavaScript: client.getSourceWallet() (queries ContinuId, builds the wallet at
- * the returned position; falls back to KNISHIO_FIXED_POSITION for a genesis bundle with no
- * ContinuID yet). Use this for non-auth molecules (token/wallet/claim creation) so the source
- * wallet binds to the bundle's current chain head and passes ContinuID chain validation.
+ * Equivalent to JavaScript: client.getSourceWallet() (queries ContinuId and builds the wallet at
+ * the returned position). Use this for non-auth molecules (token/wallet/claim creation) so the
+ * source wallet binds to the bundle's current chain head and passes ContinuID chain validation.
+ *
+ * Only an explicit null from the validator counts as a bundle with no ContinuID yet; the wallet is
+ * then at a fresh random position. When the read fails in any way (transport, HTTP status, GraphQL
+ * errors, a missing, malformed or foreign wallet) an error is returned and *wallet is NULL: do not
+ * sign anything, and call this again later.
  *
  * @param client KnishIO client instance
  * @param token Token type (optional; defaults to "USER")
  * @param wallet Output wallet (allocated, must be freed)
- * @return KNISHIO_SUCCESS on success, error code on failure
+ * @return KNISHIO_SUCCESS; KNISHIO_ERROR_INVALID_RESPONSE for an unusable reply;
+ *         KNISHIO_ERROR_WALLET_MISMATCH when the pointer is not a wallet of this secret; the
+ *         transport's error otherwise
  */
 knishio_error_t knishio_client_get_source_wallet_continuid(
     knishio_client_t* client,
@@ -224,9 +239,11 @@ knishio_error_t knishio_client_create_molecule(
  * this path). Every high-level operation goes through knishio_client_submit_molecule instead.
  *
  * @param client KnishIO client instance
- * @param molecule Molecule to propose
+ * @param molecule Molecule to propose (hash generated; KNISHIO_ERROR_MOLECULAR_HASH_MISSING without one)
  * @param molecular_hash Output molecular hash (allocated, must be freed)
- * @return KNISHIO_SUCCESS on success, error code on failure
+ * @return KNISHIO_SUCCESS when accepted, KNISHIO_ERROR_INVALID_RESPONSE when the validator rejected
+ *         it, KNISHIO_ERROR_OUTCOME_UNKNOWN when its answer was lost (see operations/recovery.h),
+ *         or the errors of knishio_client_submit_molecule for a molecule that was not executed
  */
 knishio_error_t knishio_client_propose_molecule(
     knishio_client_t* client,
@@ -240,15 +257,23 @@ knishio_error_t knishio_client_propose_molecule(
  * Runs knishio_molecule_check() on the molecule first. A molecule that fails its own check is
  * refused locally with that check's error (e.g. KNISHIO_ERROR_ATOMS_MISSING for a USER-signed
  * molecule without a ContinuID atom) and nothing is sent. Otherwise it is serialized as
- * {"molecule": ...} and sent as `mutation` through knishio_client_execute_graphql. Every
- * high-level operation that builds its own molecule submits through here.
+ * {"molecule": ...} and sent once as `mutation`. Every high-level operation that builds its own
+ * molecule submits through here.
  *
  * @param client KnishIO client instance
  * @param molecule Signed molecule (hash generated)
  * @param operation_name GraphQL operation name
- * @param mutation GraphQL mutation text taking $molecule: MoleculeInput!
- * @param response Output response (free with knishio_graphql_response_free)
- * @return KNISHIO_SUCCESS when a response was received; the check's or transport's error otherwise
+ * @param mutation GraphQL mutation text taking $molecule: MoleculeInput! and selecting
+ *        ProposeMolecule { molecularHash status reason }
+ * @param response Output response (free with knishio_graphql_response_free); response->success is
+ *        true when the molecule was accepted
+ * @return KNISHIO_SUCCESS when the validator accepted or rejected the molecule;
+ *         KNISHIO_ERROR_OUTCOME_UNKNOWN when its answer was lost or does not settle that (see
+ *         operations/recovery.h). The molecule was not executed for any other error: the check's
+ *         or transport's when it was not sent, KNISHIO_ERROR_UNAUTHENTICATED for HTTP 401 and 403,
+ *         KNISHIO_ERROR_HTTP_REQUEST for 400, 404, 413 and 429 (the status goes to the global error
+ *         handler). Then knishio_last_unexecuted_molecule() has the handle to send it with
+ *         knishio_client_resubmit()
  */
 knishio_error_t knishio_client_submit_molecule(
     knishio_client_t* client,

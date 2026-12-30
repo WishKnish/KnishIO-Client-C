@@ -109,10 +109,16 @@ knishio_error_t knishio_client_request_guest_auth_token(
  * Equivalent to JavaScript: client.requestProfileAuthToken({ secret, encrypt })
  *
  * Queries ContinuId(bundle, USER) first. A returning identity's authorization is signed by the
- * USER wallet at that position (validator 0.5.0+ then issues a proven token); a first login, or a
- * pointer the secret does not own, is signed by a fresh AUTH wallet. A rejected pointer-signed
- * proposal is retried once from a fresh AUTH wallet, so at most two molecules are proposed.
- * ContinuID query and transport errors are returned without a retry.
+ * USER wallet at that position (validator 0.5.0+ then issues a proven token); a first login (the
+ * validator answers with an explicit null) is signed by a fresh AUTH wallet. Only a pointer-signed
+ * proposal the validator definitively rejects is retried, once, from a fresh AUTH wallet, so at
+ * most two molecules are proposed. When the pointer cannot be read, or is not a USER wallet of this
+ * secret (KNISHIO_ERROR_WALLET_MISMATCH), the error is returned and nothing is signed. When the
+ * answer to a proposal is lost, KNISHIO_ERROR_OUTCOME_UNKNOWN is returned: resolve that sign-in
+ * (operations/recovery.h) before starting another. A sign-in signed at the pointer and refused with an
+ * HTTP status, or not sent, has spent that position: send it with knishio_client_resubmit()
+ * (knishio_last_unexecuted_molecule() has its handle), then sign in. A refused first login can simply be
+ * repeated.
  *
  * @param client KnishIO client instance
  * @param params Request parameters

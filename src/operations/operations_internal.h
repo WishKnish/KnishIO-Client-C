@@ -7,6 +7,7 @@
 
 #include "knishio/error.h"
 #include "knishio/crypto/mlkem.h"
+#include "../proposal_internal.h"  /* knishio_client_sign_molecule, knishio_client_propose_signed */
 
 typedef struct knishio_client knishio_client_t;
 typedef struct knishio_wallet knishio_wallet_t;
@@ -57,6 +58,20 @@ knishio_error_t knishio_client_own_wallet_at(
     const char* position,
     const char* address,
     knishio_wallet_t** wallet
+);
+
+/**
+ * @brief The wallet at the ContinuID pointer of `secret`'s bundle, as a signing key for `token`
+ *
+ * *head is NULL with KNISHIO_SUCCESS only when the validator answers with an explicit null: the
+ * bundle has not written yet. Every other reply that is not a USER wallet of this secret is an
+ * error, and so is a transport failure; the caller must then sign nothing.
+ */
+knishio_error_t knishio_client_continuid_head(
+    knishio_client_t* client,
+    const char* secret,
+    const char* token,
+    knishio_wallet_t** head
 );
 
 /**

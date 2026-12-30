@@ -8,6 +8,7 @@
  */
 
 #include "knishio/http.h"
+#include "http_internal.h"
 #include "knishio/utils/memory.h"
 #include "knishio/utils/string.h"
 #include "knishio/json/builder.h"
@@ -15,6 +16,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <strings.h>
+#include <arpa/inet.h>
 #include <pthread.h>
 #include <curl/curl.h>
 
@@ -23,6 +26,13 @@ typedef struct {
     char* memory;
     size_t size;
 } curl_response_data_t;
+
+/* The body of a request sent once, read by libcurl in order and never again. */
+typedef struct {
+    const char* data;
+    size_t size;
+    size_t offset;
+} curl_upload_t;
 
 /* Idle libcurl easy handles, reused across requests. A handle keeps its connection cache across
  * curl_easy_reset, so a reused handle sends the next request on the same keep-alive connection.
@@ -40,6 +50,10 @@ typedef struct {
 /* Internal helper function declarations */
 static size_t knishio_curl_write_callback(void* contents, size_t size, size_t nmemb, curl_response_data_t* data);
 static size_t knishio_curl_header_callback(char* buffer, size_t size, size_t nitems, curl_response_data_t* data);
+static size_t knishio_curl_read_callback(char* buffer, size_t size, size_t nitems, void* userdata);
+static int knishio_curl_refuse_rewind(void* userdata, curl_off_t offset, int origin);
+static knishio_error_t post(knishio_http_client_t* client, const char* path, const char* data,
+                            const char* content_type, curl_upload_t* upload, knishio_http_response_t** response);
 static knishio_error_t copy_http_string(char** dest, const char* src);
 static void free_http_string(char** field);
 static knishio_error_t build_graphql_payload(const char* query, const char* variables, char** payload);
@@ -319,6 +333,33 @@ knishio_error_t knishio_http_post(
     const char* content_type,
     knishio_http_response_t** response
 ) {
+    return post(client, path, data, content_type, NULL, response);
+}
+
+knishio_error_t knishio_http_post_once(
+    knishio_http_client_t* client,
+    const char* path,
+    const char* data,
+    const char* content_type,
+    bool* sent,
+    knishio_http_response_t** response
+) {
+    curl_upload_t upload = {.data = data, .size = data ? strlen(data) : 0, .offset = 0};
+    knishio_error_t error = post(client, path, data, content_type, &upload, response);
+    *sent = upload.offset > 0;
+    return error;
+}
+
+/* A POST of `data`. With `upload` set, the body goes through a callback libcurl cannot rewind, so
+ * it is transmitted at most once and upload->offset tells whether any of it was. */
+static knishio_error_t post(
+    knishio_http_client_t* client,
+    const char* path,
+    const char* data,
+    const char* content_type,
+    curl_upload_t* upload,
+    knishio_http_response_t** response
+) {
     if (!client || !path || !data || !response) {
         return KNISHIO_ERROR_INVALID_ARGS;
     }
@@ -354,8 +395,18 @@ knishio_error_t knishio_http_post(
 
     /* Configure curl options */
     curl_easy_setopt(curl, CURLOPT_URL, full_url);
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, data);
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, strlen(data));
+    if (upload) {
+        curl_easy_setopt(curl, CURLOPT_POST, 1L);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)upload->size);
+        curl_easy_setopt(curl, CURLOPT_READFUNCTION, knishio_curl_read_callback);
+        curl_easy_setopt(curl, CURLOPT_READDATA, upload);
+        curl_easy_setopt(curl, CURLOPT_SEEKFUNCTION, knishio_curl_refuse_rewind);
+    } else {
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, data);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, strlen(data));
+    }
+    /* A redirect must not carry the session token, a recovery secret or a molecule to another host. */
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, client->user_agent);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, client->timeout_seconds);
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, client->verify_ssl ? 1L : 0L);
@@ -443,11 +494,16 @@ knishio_error_t knishio_http_post(
         error = KNISHIO_ERROR_HTTP_REQUEST;
     }
 
-    /* Cleanup */
+    /* Cleanup. After a refused rewind libcurl tries the rewind again on the handle's next request,
+     * so a handle whose single send failed is not reused. */
     if (headers) {
         curl_slist_free_all(headers);
     }
-    release_handle(client, curl);
+    if (upload && res != CURLE_OK) {
+        curl_easy_cleanup(curl);
+    } else {
+        release_handle(client, curl);
+    }
     knishio_free(full_url);
 
     return error;
@@ -571,6 +627,26 @@ bool knishio_http_response_is_json(const knishio_http_response_t* response) {
     return strstr(response->content_type, "application/json") != NULL;
 }
 
+bool knishio_http_url_is_protected(const char* url) {
+    CURLU* parsed = url ? curl_url() : NULL;
+    char* scheme = NULL;
+    char* host = NULL;
+    bool is_protected = false;
+    if (parsed && curl_url_set(parsed, CURLUPART_URL, url, 0) == CURLUE_OK
+        && curl_url_get(parsed, CURLUPART_SCHEME, &scheme, 0) == CURLUE_OK
+        && curl_url_get(parsed, CURLUPART_HOST, &host, 0) == CURLUE_OK) {
+        struct in_addr v4;
+        is_protected = strcasecmp(scheme, "https") == 0
+            || strcasecmp(host, "localhost") == 0
+            || strcmp(host, "[::1]") == 0
+            || (inet_pton(AF_INET, host, &v4) == 1 && (ntohl(v4.s_addr) >> 24U) == 127);
+    }
+    curl_free(scheme);
+    curl_free(host);
+    curl_url_cleanup(parsed);
+    return is_protected;
+}
+
 knishio_error_t knishio_http_global_init(void) {
     CURLcode res = curl_global_init(CURL_GLOBAL_DEFAULT);
     return (res == CURLE_OK) ? KNISHIO_SUCCESS : KNISHIO_ERROR_HTTP_INIT;
@@ -613,6 +689,22 @@ static void release_handle(knishio_http_client_t* client, CURL* curl) {
     if (curl) {
         curl_easy_cleanup(curl);
     }
+}
+
+static size_t knishio_curl_read_callback(char* buffer, size_t size, size_t nitems, void* userdata) {
+    curl_upload_t* upload = userdata;
+    const size_t left = upload->size - upload->offset;
+    const size_t count = left < size * nitems ? left : size * nitems;
+    memcpy(buffer, upload->data + upload->offset, count);
+    upload->offset += count;
+    return count;
+}
+
+static int knishio_curl_refuse_rewind(void* userdata, curl_off_t offset, int origin) {
+    (void)userdata;
+    (void)offset;
+    (void)origin;
+    return CURL_SEEKFUNC_FAIL;
 }
 
 static size_t knishio_curl_write_callback(void* contents, size_t size, size_t nmemb, curl_response_data_t* data) {
