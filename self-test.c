@@ -41,6 +41,7 @@
 #include "knishio/utils/encoding.h"
 #include "knishio/crypto/mlkem.h"
 #include "knishio/crypto/aes_gcm.h"
+#include "tests/echo_hash.h"
 
 /* C17 Static assertions for cross-platform compatibility */
 _Static_assert(sizeof(time_t) >= 4, "time_t must be at least 32-bit");
@@ -2628,11 +2629,15 @@ static void *stub_serve(void *arg) {
         }
         char *body = stub_read_request(fd);
         const char *reply = "{\"errors\":[{\"message\":\"unscripted operation\"}]}";
+        char *verdict = NULL;
         if (body && strstr(body, "QueryContinuId")) {
             reply = "{\"data\":{\"ContinuId\":null}}";
         } else if (body && strstr(body, "ProposeMolecule")) {
             reply = "{\"data\":{\"ProposeMolecule\":{\"molecularHash\":\"h\",\"status\":\"accepted\","
                     "\"reason\":null,\"payload\":\"{\\\"token\\\":\\\"jwt-accepted\\\"}\",\"createdAt\":\"0\"}}}";
+            /* A reply about another molecule is an unknown outcome, not an acceptance. */
+            verdict = echo_molecular_hash(reply, body);
+            if (verdict) reply = verdict;
             pthread_mutex_lock(&s->lock);
             free(s->last_proposal);
             s->last_proposal = body;
@@ -2647,6 +2652,7 @@ static void *stub_serve(void *arg) {
         if (stub_send_all(fd, head, (size_t)head_len)) {
             stub_send_all(fd, reply, strlen(reply));
         }
+        cJSON_free(verdict);
         close(fd);
     }
     return NULL;
